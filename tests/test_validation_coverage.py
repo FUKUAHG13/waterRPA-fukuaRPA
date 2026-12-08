@@ -1657,6 +1657,40 @@ class UntilExtraTests(unittest.TestCase):
         finally:
             os.unlink(img_path)
 
+    def test_until_precheck_uses_effective_step_grayscale(self):
+        """Custom grayscale must be reflected in pre-run template validation."""
+        from unittest import mock
+
+        with tempfile.NamedTemporaryFile(suffix=".png", delete=False) as f:
+            img_path = f.name
+        try:
+            _write_test_png(img_path, width=64, height=64)
+            config = _cfg()
+            config["gray_en"] = False
+            task = self._until_task(
+                until_cond1_mode="图片出现",
+                until_cond1_image=img_path,
+                until_cond1_region="",
+                custom_en=True,
+                custom_gray=True,
+            )
+            def status(_path, gray):
+                return (True, "") if not gray else (False, "低细节")
+            with mock.patch(
+                "fukua_rpa.validation.template_detail_status", side_effect=status
+            ):
+                error = validate_task_list([task], config)
+            self.assertIn("模板不安全", error)
+
+            task.pop("custom_en")
+            task.pop("custom_gray")
+            with mock.patch(
+                "fukua_rpa.validation.template_detail_status", side_effect=status
+            ):
+                self.assertIsNone(validate_task_list([task], config))
+        finally:
+            os.unlink(img_path)
+
 
 class WrapperExceptionTests(unittest.TestCase):
     """Cover lines 941-942, 960-961: exception handling in wrappers."""

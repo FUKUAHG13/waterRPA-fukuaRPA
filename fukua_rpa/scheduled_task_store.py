@@ -263,6 +263,12 @@ class ScheduledTaskStore:
         self._future_version_rejected = False
         self.load()
 
+    @property
+    def persistence_blocked(self) -> bool:
+        """True when the on-disk tasks file was rejected and must not be overwritten."""
+        with self._lock:
+            return self._future_version_rejected
+
     # ----- loading -----
     def load(self) -> None:
         """(Re)load tasks and history from disk into memory.
@@ -301,13 +307,16 @@ class ScheduledTaskStore:
                 raw = {"tasks": []}
             if raw:
                 raw_version = raw.get("schema_version")
-                if (
-                    isinstance(raw_version, (int, float))
-                    and int(raw_version) > SCHEDULE_SCHEMA_VERSION
-                ):
+                # SAFETY: a missing key is the legacy form. An explicit null
+                # is an unsupported version, so preserve the original file.
+                version_supported = (
+                    type(raw_version) is int
+                    and 0 <= raw_version <= SCHEDULE_SCHEMA_VERSION
+                )
+                if "schema_version" in raw and not version_supported:
                     import logging
                     logging.getLogger(__name__).error(
-                        "计划任务文件 schema_version=%s 高于当前支持 %s，"
+                        "计划任务文件 schema_version=%r 不是当前支持的整数版本（0～%s），"
                         "已拒绝加载（原文件保留，后续保存被禁止以免降级覆盖）",
                         raw_version,
                         SCHEDULE_SCHEMA_VERSION,

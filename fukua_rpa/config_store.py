@@ -356,13 +356,22 @@ def _record_from_payload(
     """
     if not isinstance(payload, dict) or payload.get("format") != expected_format:
         raise ValueError(f"{label}格式无效")
-    version = int(payload.get("version", 0) or 0)
+    version = payload.get("version", 0)
+    # SAFETY: 信封版本来自外部存储，非整数形状（含 None/bool/float/str）不得被
+    # int() 静默转换成可用版本后继续加载。
+    if type(version) is not int:
+        raise UnsupportedProfileVersion(
+            f"{label}版本必须是整数；检测到外部或不受支持的版本形状，"
+            "已拒绝读取并保护原文件。"
+        )
+    if version < 0:
+        raise UnsupportedProfileVersion(
+            f"{label}版本无效：版本不能小于 0（{version}）"
+        )
     if version > maximum_version:
         raise UnsupportedProfileVersion(
             f"{label}版本 {version} 高于本程序支持的版本 {maximum_version}"
         )
-    if version < 0:
-        raise ValueError(f"{label}版本无效")
     profiles = payload.get("profiles")
     current_profile = str(payload.get("current_profile", "") or "")
     error = validate_profiles_payload(profiles)

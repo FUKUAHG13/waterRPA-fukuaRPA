@@ -33,6 +33,18 @@ def config_bool(value: Any) -> bool:
     return bool(value)
 
 
+def effective_use_grayscale(task: Mapping[str, Any], default_grayscale: bool) -> bool:
+    """Resolve the grayscale flag actually used by image matching.
+
+    DESIGN: pre-run validation and runtime policy must consume the same effective
+    value. A per-step custom setting only applies when ``custom_en`` is enabled;
+    otherwise the global default is authoritative.
+    """
+    if config_bool(task.get("custom_en", False)):
+        return config_bool(task.get("custom_gray", default_grayscale))
+    return bool(default_grayscale)
+
+
 def task_is_disabled(task: Mapping[str, Any]) -> bool:
     """Return whether a workflow step is temporarily excluded from execution."""
 

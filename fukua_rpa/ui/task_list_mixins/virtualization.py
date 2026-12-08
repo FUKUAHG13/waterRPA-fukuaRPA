@@ -16,6 +16,7 @@ import time
 from PySide6.QtCore import QPoint, QSize, Qt
 from PySide6.QtWidgets import QApplication
 
+from .. import task_row_metrics as row_metrics
 from ..performance_hooks import ui_metrics
 
 
@@ -24,26 +25,19 @@ class VirtualizationMixin:
     _ANCHOR_SEARCH_LIMIT = 512
 
     def show_drag_placeholders(self):
-        """Expose summaries for non-materialized rows during a manual drag."""
+        """Keep normal lightweight rows visible during a manual drag.
 
-        # INVARIANT（v1.1.19）：手动拖拽占位与滚动条占位互斥。进入手动拖拽前
-        # 先清掉滚动条占位，避免两套列表对同一 item 交叉 setText/clear。
+        旧实现把 ``item.text()`` 写成步骤摘要；委托的 ``should_preview()``
+        见到文本就让位，于是整张列表在拖拽期退化成裸文本摘要，只有源行
+        被物化成完整控件，视觉与正常步骤行不一致。现在拖拽期仍由委托绘制
+       同一套紧凑行，移动语义只由 badge、源行状态和插入线表达。
+        """
+
+        # INVARIANT：手动拖拽占位与滚动条占位互斥。进入手动拖拽前先清掉
+        # 滚动条占位；本方法不再改写任何 item.text()/data/sizeHint，也不
+        # 新建整行控件。
         self._clear_scroll_placeholders()
-        for row in range(self.count()):
-            item = self.item(row)
-            if (
-                item is None
-                or item.isHidden()
-                or self.itemWidget(item) is not None
-                or item.text()
-            ):
-                continue
-            summary = str(item.data(Qt.UserRole + 1) or "").strip()
-            if not summary:
-                continue
-            item.setText(summary)
-            # 记录 (row, item, original_text) 三元组，clear 时按行核对。
-            self._drag_placeholder_items.append((row, item, ""))
+        self._drag_placeholder_items.clear()
 
     def clear_drag_placeholders(self):
         """Clear only texts installed by :meth:`show_drag_placeholders`."""
@@ -58,7 +52,7 @@ class VirtualizationMixin:
 
         预览委托（``StepRowPreviewDelegate``）对未物化空行无条件绘制同版式预览，
         纯文本摘要占位已无必要。保留方法签名与拖动期调用点，仅维护一个供测试
-        观察的视口行集合；手动拖拽摘要路径 ``show_drag_placeholders`` 不受影响。
+        观察的视口行集合；手动拖拽同样交给委托绘制，不安装文本占位。
 
         INVARIANT：不改写任何 ``item.text()`` / data / sizeHint；不新建控件。
         """
@@ -109,10 +103,11 @@ class VirtualizationMixin:
         self._slider_dragging = False
         # INVARIANT：补齐必须用「滚动条稳定后」的最终视口。sliderReleased 回调
         # 触发瞬间 value 可能处于释放点中间态甚至越界，且滚动范围仍在重算（实测
-        # max 88→87 延迟到后续事件循环），此刻算 target 会漏行。清空拖动期冻结
-        # 的旧集合，使后续 refresh 的 scan=target|空集 恰为最终视口，不物化拖动
-        # 路径上的额外行。
-        self._last_target_materialized = set()
+        # max 88→87 延迟到后续事件循环），此刻算 target 会漏行。
+        # FR-SCROLL-20261203-001：此处不再清空按下时冻结的旧集合。旧视口仍绑定
+        # 控件由实际绑定记录提供回收入口；冻结集合只作为拖动期语义保留，不参与
+        # 松手后的保活判断，避免再次出现“已知旧行无人扫描”的缺口。
+
         # DESIGN：不在此刻主动刷新（value 未稳定）。范围重算时 Qt 会再发
         # valueChanged/rangeChanged，其 50ms 合并刷新按稳定后的最终视口补齐；
         # 若 value 未再变化，则安排一次兜底刷新，保证松手后一定按需补齐。
@@ -131,10 +126,14 @@ class VirtualizationMixin:
         self.refresh_virtual_widgets()
 
     def virtual_row_size_hint(self):
+        # REVIEW-20261205-001：item 高度 = 行容器高度 + 列表项内边距；150%
+        # 实测容器 79、item 85。只返回 79 会让 setItemWidget 后的行控件再次
+        # 被裁剪 3px，因此这里统一返回 item 高度。
         return QSize(
             0,
             max(
                 int(self._virtual_min_row_height),
+                int(getattr(self, "_virtual_item_height", 0)),
                 int(self._virtual_row_height),
             ),
         )
@@ -145,7 +144,8 @@ class VirtualizationMixin:
         controls_height = (
             0
             if presentation.get("controls_hidden")
-            else self._virtual_row_height
+            else int(getattr(self, "_virtual_item_height", 0))
+            or self._virtual_row_height
         )
         header_height = int(self._virtual_group_header_height)
         return QSize(
@@ -158,16 +158,25 @@ class VirtualizationMixin:
 
     def update_virtual_row_height(self, scale):
         effective_scale = max(0.375, min(5.4, float(scale)))
-        self._virtual_min_row_height = max(
-            1, int(round(42 * effective_scale))
+        # REVIEW-20261205-001：行高/分组头/字段框/行尾按钮共用同一倍率度量；
+        # 行容器取「控件布局最小高度」，item 再叠加列表项内边距，避免 150%
+        # 下 63px 行高把 69px 动作框裁剪到 48px。
+        row_metrics_for_scale = row_metrics.scaled_metrics(effective_scale)
+        self._virtual_scale = effective_scale
+        self._virtual_min_row_height = row_metrics_for_scale.min_row_height
+        self._virtual_group_header_height = (
+            row_metrics_for_scale.group_header_height
         )
-        self._virtual_group_header_height = max(
-            1, int(round(32 * effective_scale))
-        )
-        self._virtual_row_height = max(
-            self._virtual_min_row_height,
-            int(round(self.BASE_ROW_HEIGHT * effective_scale)),
-        )
+        self._virtual_row_height = row_metrics_for_scale.row_container_height
+        self._virtual_item_height = row_metrics_for_scale.item_height
+        # REVIEW-20261205-002：倍率/密度变化后实测几何失效，下一次刷新重测。
+        invalidate = getattr(self, "invalidate_row_geometry", None)
+        if callable(invalidate):
+            invalidate()
+        # 倍率/密度变化后立即重测（列表为空时安全返回 None，后续刷新再补测）。
+        ensure_geometry = getattr(self, "ensure_row_geometry", None)
+        if callable(ensure_geometry):
+            ensure_geometry()
         # v1.1.20：行高/缩放变化后预览委托的字体与几何失效，清空其只读缓存。
         delegate = getattr(self, "_preview_delegate", None)
         if delegate is not None and hasattr(delegate, "invalidate"):
@@ -277,7 +286,16 @@ class VirtualizationMixin:
         if total <= 0:
             return (0, -1)
         height = max(1, int(self.viewport().height()))
-        min_h = max(1, int(getattr(self, "_virtual_min_row_height", 42)))
+        min_h = max(
+            1,
+            int(
+                getattr(
+                    self,
+                    "_virtual_min_row_height",
+                    row_metrics.MIN_ROW_HEIGHT,
+                )
+            ),
+        )
         span = height // min_h + 2 * self.VIRTUAL_BUFFER_ROWS + 2
 
         top_hit = self._index_at_viewport(1)
@@ -332,6 +350,24 @@ class VirtualizationMixin:
 
     def _target_materialized_rows(self):
         count = self.count()
+        # FR-SCROLL-20261203-002：可见不等于需要编辑。默认目标只含显式激活
+        # 行和活动时序编辑器锚点；普通滚轮/触控板/滑块与短列表均由委托绘制，
+        # 不再按视口批量创建 TaskRow。
+        activated = self.activated_rows() if callable(
+            getattr(self, "activated_rows", None)
+        ) else set()
+        target = {row for row in activated if 0 <= row < count}
+        active_editor = self.active_timeline_editor_item()
+        if active_editor is not None:
+            editor_row = self.row(active_editor)
+            if 0 <= editor_row < count:
+                target.add(editor_row)
+        return target
+
+    def _legacy_viewport_target_rows(self):
+        """Old viewport+buffer target, retained only as a fallback helper."""
+
+        count = self.count()
         if count <= self.VIRTUALIZATION_THRESHOLD:
             return set(range(count))
         anchor = self._viewport_row_anchor()
@@ -383,19 +419,53 @@ class VirtualizationMixin:
         self._virtual_refreshing = True
         started_ns = time.perf_counter_ns()
         dragging = bool(self._slider_dragging)
+        updates_disabled = False
         try:
-            self.setUpdatesEnabled(False)
             target = self._target_materialized_rows()
+            # INVARIANT（FR-SCROLL-20261203-001）：扫描候选是「当前目标 + 实际
+            # 仍绑定控件的行」，而不是历史目标快照。拖动期保持按下时冻结集合，
+            # 只处理当前 target 与仍活动的绑定；松手后同一套实际绑定记录负责
+            # 回收离开最终视口的行，滚动热路径不按总行数扫描。
+            bound = self.bound_rows() if callable(
+                getattr(self, "bound_rows", None)
+            ) else set()
+            current = self.currentRow()
+            current_item = (
+                self.item(current) if 0 <= current < self.count() else None
+            )
+            current_widget = (
+                self.itemWidget(current_item) if current_item is not None else None
+            )
+            # v1.1.41：纯滚动且没有真实行控件时，刷新无事可做。旧实现仍会
+            # setUpdatesEnabled(False/True)，重新启用更新会额外触发整视口重绘；
+            # 60Hz 滚动时每 50ms 一次，白耗一次全量绘制。这里直接返回，仅在
+            # 确有目标/绑定行或当前行控件时进入物化/回收路径。
+            if not dragging and not target and not bound and current_widget is None:
+                # 新方案首批步骤载入后先补一次实测，后续纯滚动直接沿用。
+                cached_geometry = getattr(self, "cached_row_geometry", None)
+                if callable(cached_geometry) and cached_geometry() is None:
+                    self.ensure_row_geometry()
+                if self._last_target_materialized:
+                    self._last_target_materialized = set()
+                metrics = ui_metrics(self)
+                if metrics is not None:
+                    metrics.increment("ui.task_list.virtual_refreshes")
+                    metrics.set_gauge("ui.task_list.total_rows", self.count())
+                    metrics.set_gauge(
+                        "ui.task_list.materialized_rows",
+                        self.materialized_row_count(),
+                    )
+                return
+            self.setUpdatesEnabled(False)
+            updates_disabled = True
             if dragging:
                 # 拖动期：摘要占位由 _on_slider_moved 即时安装；这里按当前视口
                 # 重建一次，保证与回收判断使用同一 target，且不新建完整控件。
                 self._install_scroll_placeholders(target)
             focus = QApplication.focusWidget()
-            # INVARIANT（v1.1.19）：普通滚动 scan=target|_last_target_materialized
-            # 以便及时回写旧视口行。拖动期只用当前 target：快速往返时不逐帧重建
-            # 路径上的行；_last_target_materialized 在拖动期保持按下时的快照不动，
-            # 旧视口行的残留 widget 在松手补齐时由最终视口统一回收。
-            scan = target if dragging else (target | self._last_target_materialized)
+            scan = target | bound
+            if 0 <= current < self.count():
+                scan.add(current)
             materialized_delta = 0
             for row in sorted(scan):
                 if not (0 <= row < self.count()):
@@ -404,7 +474,7 @@ class VirtualizationMixin:
                 widget = self.itemWidget(item)
                 if widget is None:
                     if row in target and not dragging:
-                        # 拖动期不新建完整 TaskRow；摘要占位已覆盖空行。
+                        # 拖动期不新建完整 TaskRow；轻量委托继续绘制空行。
                         data = item.data(Qt.UserRole)
                         if isinstance(data, dict):
                             restore(item, data)
@@ -432,8 +502,8 @@ class VirtualizationMixin:
                 # 会一直不被回收（v1.1.19 曾误加导致回归，已修正）。
                 if row in target or keeps_dialog or keeps_picker or keeps_focus:
                     continue
-                # INVARIANT：回收前必须完成草稿回写，草稿不丢。摘要占位只安装在
-                # itemWidget is None 的空行上，不与已物化控件的 item.text() 竞争。
+                # INVARIANT：回收前必须完成草稿回写，草稿不丢。轻量预览不改写
+                # item.text()，也不与已物化控件的 item.text() 竞争。
                 try:
                     data = widget.get_data()
                     summary = widget.drag_summary()
@@ -446,11 +516,19 @@ class VirtualizationMixin:
                     self.group_row_size_hint(item.data(Qt.UserRole + 2))
                 )
                 self.removeItemWidget(item)
+                unregister = getattr(self, "unregister_bound_row", None)
+                if callable(unregister):
+                    unregister(item)
                 materialized_delta -= 1
                 widget.hide()
                 widget.deleteLater()
             if not dragging:
                 self._last_target_materialized = target
+                # REVIEW-20261205-002：物化决策完成后按需测量一次真实行几何；
+                # 缓存有效时为零成本，paint 热路径不测量。
+                ensure_geometry = getattr(self, "ensure_row_geometry", None)
+                if callable(ensure_geometry):
+                    ensure_geometry()
             # Update the incremental materialized-row counter.
             total = self.count()
             if self._materialized_count is not None and self._materialized_count_items == total:
@@ -467,7 +545,8 @@ class VirtualizationMixin:
                     self.materialized_row_count(),
                 )
         finally:
-            self.setUpdatesEnabled(True)
+            if updates_disabled:
+                self.setUpdatesEnabled(True)
             metrics = ui_metrics(self)
             if metrics is not None:
                 metrics.observe_since("ui.task_list.virtual_refresh", started_ns)

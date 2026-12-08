@@ -20,6 +20,7 @@ from fukua_rpa.constants import (
     MAX_TIMELINE_EVENT_SECONDS,
     MAX_TIMELINE_EVENTS,
 )
+from fukua_rpa.json_safety import loads_bounded_json
 
 # 与回放侧 actions/input_timeline.MAX_TRAJECTORY_JSON_BYTES 同值。
 MAX_TRAJECTORY_JSON_BYTES = 4 * 1024 * 1024
@@ -68,7 +69,11 @@ def parse_trajectory(raw: str) -> TrajectoryResult:
     if len(text.encode("utf-8")) > MAX_TRAJECTORY_JSON_BYTES:
         return TrajectoryResult(False, reason="轨迹数据超过字节上限")
     try:
-        parsed: Any = json.loads(text)
+        parsed: Any = loads_bounded_json(
+            text,
+            max_bytes=MAX_TRAJECTORY_JSON_BYTES,
+            label="鼠标轨迹",
+        )
     except (ValueError, TypeError):
         return TrajectoryResult(False, reason="轨迹不是合法 JSON")
     if not isinstance(parsed, list) or not parsed:

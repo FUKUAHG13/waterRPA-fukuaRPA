@@ -567,6 +567,13 @@ class ScheduledTaskEditor(FloatingSettingsDialog):
         self._on_try_run(profile_id)
 
     def _on_save(self) -> None:
+        if self._service.persistence_blocked:
+            QMessageBox.warning(
+                self,
+                "只读保护",
+                "计划任务文件由更高版本或不受支持的格式写入，当前版本不能保存修改。",
+            )
+            return
         if self._is_runtime_editing_locked():
             QMessageBox.warning(
                 self,

@@ -186,6 +186,14 @@ class TaskConfigDialogController:
         main_window = host.window()
         if hasattr(main_window, "unregister_task_config_dialog"):
             main_window.unregister_task_config_dialog(dialog)
+        parent_item = getattr(host, "parent_item", None)
+        task_list = parent_item.listWidget() if parent_item is not None else None
+        unmark = getattr(task_list, "unmark_row_active", None)
+        if callable(unmark):
+            unmark(parent_item)
+        schedule = getattr(task_list, "schedule_virtual_refresh", None)
+        if callable(schedule):
+            schedule()
         dialog.deleteLater()
 
     def close(self):

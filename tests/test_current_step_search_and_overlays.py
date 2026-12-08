@@ -85,7 +85,7 @@ class UiEntryTests(QtCallbackGuardMixin, unittest.TestCase):
             row.index_label.fontMetrics().horizontalAdvance("250.") + 12,
         )
 
-    def test_drag_placeholders_expose_offscreen_summaries_and_clear(self):
+    def test_drag_keeps_item_text_untouched_and_summarizes_in_badge(self):
         widget = DraggableListWidget()
         self.addCleanup(dispose_widget, self.app, widget)
         for index in range(100):
@@ -98,7 +98,11 @@ class UiEntryTests(QtCallbackGuardMixin, unittest.TestCase):
 
         widget.startDrag(Qt.MoveAction)
         self.assertTrue(widget._drag_active)
-        self.assertTrue(any(widget.item(i).text() for i in range(80, 100)))
+        # 拖拽期不能再把摘要写进 item.text()：那会让轻量委托停止绘制，
+        # 整张列表退化成裸文本。移动摘要只出现在悬浮 badge。
+        self.assertTrue(all(widget.item(i).text() == "" for i in range(100)))
+        self.assertIn("正在移动", widget.drag_source_badge.text())
+        self.assertIn("左键单击", widget.drag_source_badge.text())
         widget.cancel_manual_drag()
         self.assertTrue(all(widget.item(i).text() == "" for i in range(100)))
 

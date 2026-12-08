@@ -55,6 +55,10 @@ _HEARTBEAT_INTERVAL_S = 60.0
 _WAKE_JUMP_FACTOR = 3.0
 
 
+class ScheduledTaskPersistenceBlockedError(RuntimeError):
+    """Raised when the task store is in read-only protection."""
+
+
 class ScheduledTaskService(QObject):
     """Application-level scheduler and single source of truth for task state.
 
@@ -948,20 +952,36 @@ class ScheduledTaskService(QObject):
     # ------------------------------------------------------------------
     # mutations
     # ------------------------------------------------------------------
+    @property
+    def persistence_blocked(self) -> bool:
+        """True when the on-disk tasks file was rejected (read-only protection)."""
+        return self._store.persistence_blocked
+
+    def _ensure_mutation_allowed(self) -> None:
+        """Refuse mutations while the tasks file is under read-only protection."""
+        if self._store.persistence_blocked:
+            raise ScheduledTaskPersistenceBlockedError(
+                "计划任务文件由更高版本或不受支持的格式写入，当前版本处于只读保护，"
+                "不能修改计划任务。"
+            )
+
     def add_task(self, task: ScheduledTask) -> None:
         """Persist a new task, notify views, and recompute scheduling."""
+        self._ensure_mutation_allowed()
         self._store.add(task)
         self.tasks_changed.emit()
         self._recompute()
 
     def update_task(self, task: ScheduledTask) -> None:
         """Persist changes to an existing task and recompute scheduling."""
+        self._ensure_mutation_allowed()
         self._store.update(task)
         self.tasks_changed.emit()
         self._recompute()
 
     def remove_task(self, schedule_id: str) -> None:
         """Delete a task and drop any in-flight run tracking for it."""
+        self._ensure_mutation_allowed()
         self._store.remove(schedule_id)
         self._running.pop(schedule_id, None)
         self.tasks_changed.emit()
@@ -969,6 +989,7 @@ class ScheduledTaskService(QObject):
 
     def set_enabled(self, schedule_id: str, enabled: bool) -> None:
         """Enable or disable a task and recompute scheduling."""
+        self._ensure_mutation_allowed()
         self._store.set_enabled(schedule_id, enabled)
         self.tasks_changed.emit()
         self._recompute()
@@ -982,6 +1003,7 @@ class ScheduledTaskService(QObject):
         """
         if not schedule_ids:
             return
+        self._ensure_mutation_allowed()
         self._store.set_enabled_many(schedule_ids, enabled)
         self.tasks_changed.emit()
         self._recompute()
@@ -994,6 +1016,7 @@ class ScheduledTaskService(QObject):
         """
         if not schedule_ids:
             return
+        self._ensure_mutation_allowed()
         self._store.remove_many(schedule_ids)
         for schedule_id in schedule_ids:
             self._running.pop(schedule_id, None)
@@ -1009,6 +1032,7 @@ class ScheduledTaskService(QObject):
         Returns:
             The newly created ScheduledTask, or None if the source is missing.
         """
+        self._ensure_mutation_allowed()
         src = self._store.get(schedule_id)
         if src is None:
             return None
@@ -1050,6 +1074,7 @@ class ScheduledTaskService(QObject):
         Returns:
             List of successfully imported ScheduledTask objects.
         """
+        self._ensure_mutation_allowed()
         imported: list[ScheduledTask] = []
         errors: list[str] = []
         # FR-20260812-D13-003: 两阶段导入。先全量解析/校验/冲突再生，全部

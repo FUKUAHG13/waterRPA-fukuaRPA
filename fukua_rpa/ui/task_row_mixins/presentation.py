@@ -9,6 +9,7 @@
 from PySide6.QtWidgets import QGraphicsOpacityEffect, QStyle
 
 from ...workflow_metadata import normalize_editor_metadata, normalize_step_note
+from .. import task_row_metrics as row_metrics
 from ..lifecycle import is_runtime_editing_locked
 
 
@@ -18,6 +19,25 @@ class TaskRowPresentationMixin:
     def set_group_presentation(self, presentation):
         presentation = presentation if isinstance(presentation, dict) else {}
         headers = presentation.get("headers", [])
+        item = getattr(self, "parent_item", None)
+        view = None
+        if item is not None:
+            try:
+                view = item.listWidget()
+            except RuntimeError:
+                view = None
+        # FR-LAYOUT-20261204-002：分组头高度与虚拟行/预览同源，避免真实行
+        # 因字体或 QSS 自然高度变成 38px 而下移正文列。
+        header_h = max(
+            1,
+            int(
+                getattr(
+                    view,
+                    "_virtual_group_header_height",
+                    row_metrics.GROUP_HEADER_HEIGHT,
+                )
+            ),
+        )
         for index, frame in enumerate(getattr(self, "group_header_frames", ())):
             if index >= len(headers):
                 frame.hide()
@@ -25,6 +45,8 @@ class TaskRowPresentationMixin:
             header = headers[index]
             depth = max(1, min(3, int(header.get("depth", index + 1))))
             frame.setProperty("groupDepth", depth)
+            # UI-CONVENTION: allow fixed-geometry reason=分组头与虚拟行同源高度
+            frame.setFixedHeight(header_h)
             frame.layout().setContentsMargins(8 + (depth - 1) * 14, 3, 8, 3)
             self.group_header_labels[index].setText(str(header.get("name", "未命名分组")))
             count = max(1, int(header.get("count", 1)))
@@ -45,6 +67,11 @@ class TaskRowPresentationMixin:
         if self.timeline_editor is not None:
             self.timeline_editor.setVisible(controls_visible)
         self.layout.setContentsMargins(8 + depth * 10, 5, 7, 5)
+        # FR-LAYOUT-20261204-002：分组缩进改变后正文列宽随之变化，立即激活
+        # 布局并重算备注列宽，避免物化首帧备注列与轻量预览错列。
+        self.layout.invalidate()
+        self._sync_note_column_width()
+        self.layout.activate()
         for name, value in {
             "groupDepth": depth,
             "groupStart": bool(presentation.get("group_start", False)),

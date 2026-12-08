@@ -2,6 +2,7 @@
 """v1.1.17 修复 2：鼠标轨迹采样点纯模型契约（不依赖 Qt）。"""
 import unittest
 
+from fukua_rpa.constants import MAX_TIMELINE_EVENTS
 from fukua_rpa.trajectory_editor import (
     format_trajectory_summary,
     parse_trajectory,
@@ -78,6 +79,19 @@ class TrajectoryModelTests(unittest.TestCase):
         huge = "[" + ",".join(["[0,0,0]"] * 200000) + "]"
         result = parse_trajectory(huge)
         self.assertFalse(result.ok)
+
+    def test_deep_nested_json_is_rejected_without_recursion_error(self):
+        # FR-20261201-003：深层嵌套 JSON 不得以 RecursionError 穿透解析边界。
+        result = parse_trajectory("[" * 100_000)
+        self.assertFalse(result.ok)
+
+    def test_bounded_parser_accepts_legal_max_points(self):
+        # 有界解析的深度/节点上限不得误伤合法 50,000 点轨迹。
+        points = [(i, i % 1000, i % 1000) for i in range(MAX_TIMELINE_EVENTS)]
+        raw = serialize_trajectory(points)
+        result = parse_trajectory(raw)
+        self.assertTrue(result.ok, result.reason)
+        self.assertEqual(len(result.points), MAX_TIMELINE_EVENTS)
 
 
 if __name__ == "__main__":

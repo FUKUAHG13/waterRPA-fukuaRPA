@@ -80,6 +80,9 @@ class UiPerformanceTests(QtCallbackGuardMixin, unittest.TestCase):
             self.app.processEvents()
 
             self.assertIsNone(window.task_list.itemWidget(window.task_list.item(0)))
+            # 普通滚动/选中不物化；显式定位入口才创建目标行。
+            self.assertIsNone(window.task_list.itemWidget(last))
+            window.task_list.activate_row(last)
             self.assertIsNotNone(window.task_list.itemWidget(last))
             snapshot = window.snapshot_tasks()
             self.assertEqual(snapshot[0]["value"], "0,0")
@@ -129,6 +132,8 @@ class UiPerformanceTests(QtCallbackGuardMixin, unittest.TestCase):
             self.app.processEvents()
             task_list.schedule_virtual_refresh(immediate=True)
             self.app.processEvents()
+            # 与 search/debug 的真实定位入口一致：显式激活目标行。
+            task_list.activate_row(target)
 
             self.assertIsNotNone(task_list.itemWidget(target))
             self.assertEqual(task_list.currentRow(), 100)

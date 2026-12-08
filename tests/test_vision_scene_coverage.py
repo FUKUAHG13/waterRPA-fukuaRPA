@@ -597,6 +597,50 @@ class WaitFingerprintSceneTests(unittest.TestCase):
         )
         self.assertTrue(result)
 
+    def test_fingerprint_backend_available_respects_breaker(self):
+        """FR-20261130-003: 共用判定在熔断置位时返回 False。"""
+        from fukua_rpa.vision.scene import _fingerprint_backend_available
+
+        engine = make_engine()
+        engine.use_native_core = True
+        native = mock.Mock()
+        native.available = True
+        native.has_scene_fingerprint = True
+        engine.native_core = native
+
+        engine._native_disabled_for_run = True
+        self.assertIs(_fingerprint_backend_available(engine), False)
+        engine._native_disabled_for_run = False
+        self.assertIs(_fingerprint_backend_available(engine), True)
+
+    def test_breaker_tightens_fingerprint_interval(self):
+        """FR-20261130-003: 熔断后 sleep 实参加入 0.25 下限。"""
+        engine = make_engine()
+        engine.use_native_core = True
+        native = mock.Mock()
+        native.available = True
+        native.has_scene_fingerprint = True
+        engine.native_core = native
+        engine._native_disabled_for_run = True
+        # 第三次 check 时停止：第一次迭代不走 sleep，第二次迭代进入 sleep 后
+        # 立即退出；避免末尾 remaining 极小造成 min(interval, remaining) 失真。
+        engine.check_stop_flag = mock.Mock(
+            side_effect=[False, False, False, True]
+        )
+        context = {"search_regions": None}
+        base = make_small_image()
+        anchor = (make_scene_signature(base),)
+        deadline = time.monotonic() + 5.0
+        engine.capture_scene_signatures = mock.Mock(return_value=anchor)
+
+        with mock.patch("fukua_rpa.vision.scene.time.sleep") as sleep_mock:
+            engine._wait_fingerprint_scene(
+                context, "balanced", anchor, deadline
+            )
+        self.assertTrue(sleep_mock.called)
+        captured = sleep_mock.call_args.args[0]
+        self.assertAlmostEqual(captured, max(0.10, 0.25))
+
     def test_stop_flag_at_top_of_loop(self):
         engine = make_engine()
         engine.use_native_core = True

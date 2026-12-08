@@ -9,6 +9,7 @@
 from __future__ import annotations
 
 import copy
+from dataclasses import replace
 
 from PySide6.QtCore import QEvent, QPoint, QRect, QSize, Qt, QTimer, Signal
 from PySide6.QtGui import QColor, QHelpEvent, QKeySequence, QPainter, QPen
@@ -351,11 +352,13 @@ class TimelineEditorPanel(QWidget):
     applyRequested = Signal(object)
     cancelRequested = Signal()
 
-    def __init__(self, task, parent=None):
+    def __init__(self, task, parent=None, *, read_only=False, status_reason=""):
         super().__init__(parent)
         self.setObjectName("timelineEditorPanel")
         # 编辑器内的鼠标操作不能冒泡成外层步骤的拖动。
         self.setAttribute(Qt.WA_NoMousePropagation)
+        self._read_only = bool(read_only)
+        self._status_reason = str(status_reason or "")
         self._source_label = timeline_source_label(task)
         raw = task.get("input_events") if isinstance(task, dict) else None
         self._original_events = copy.deepcopy(raw) if isinstance(raw, list) else []
@@ -369,6 +372,8 @@ class TimelineEditorPanel(QWidget):
         self._visible_start = 0.0
         self._duration = 0.0
         self._build_ui()
+        if self._status_reason:
+            self.status.setText(self._status_reason)
         self._reload()
 
     def _build_ui(self):
@@ -378,13 +383,16 @@ class TimelineEditorPanel(QWidget):
         # 高度随内容，不给主体区域制造纵向留白。
         header = QHBoxLayout()
         header.addWidget(QLabel(f"{self._source_label}录制"))
-        header.addWidget(
-            HelpBtn(
+        help_text = (
+            "该录制结构无法安全编辑，仅可查看详情、展开与折叠；不会写回当前步骤。"
+            if self._read_only
+            else (
                 "修改先保存在草稿中，点击「应用」才写入当前步骤，点击「取消」丢弃草稿。"
                 "每行行尾按钮可查看详情、改位置、改等待、删除、展开或折叠。"
                 "点击「详情」在列表下方展开时间线与轨迹（拖拽与移动仅可预览），再次点击收起。"
             )
         )
+        header.addWidget(HelpBtn(help_text))
         self.summary_label = QLabel("")
         self.summary_label.setObjectName("timelineSummary")
         header.addWidget(self.summary_label)
@@ -392,6 +400,7 @@ class TimelineEditorPanel(QWidget):
         self.edit_wait_btn = QPushButton("调整等待…")
         self.edit_wait_btn.setObjectName("timelineEditWait")
         self.edit_wait_btn.clicked.connect(self._on_edit_wait)
+        self.edit_wait_btn.setVisible(not self._read_only)
         header.addWidget(self.edit_wait_btn)
         root.addLayout(header)
 
@@ -476,6 +485,7 @@ class TimelineEditorPanel(QWidget):
         self.undo_btn = QPushButton("撤销")
         self.undo_btn.setObjectName("timelineUndo")
         self.undo_btn.clicked.connect(self._on_undo)
+        self.undo_btn.setVisible(not self._read_only)
         footer.addWidget(self.undo_btn)
         self.status = QLabel("")
         self.status.setObjectName("timelineStatus")
@@ -485,11 +495,12 @@ class TimelineEditorPanel(QWidget):
         cancel = QPushButton("取消")
         cancel.setObjectName("timelineCancel")
         cancel.clicked.connect(self.cancelRequested)
-        apply_btn = QPushButton("应用")
-        apply_btn.setObjectName("timelineApply")
-        apply_btn.clicked.connect(self._on_apply)
+        self.apply_btn = QPushButton("应用")
+        self.apply_btn.setObjectName("timelineApply")
+        self.apply_btn.clicked.connect(self._on_apply)
+        self.apply_btn.setVisible(not self._read_only)
         footer.addWidget(cancel)
-        footer.addWidget(apply_btn)
+        footer.addWidget(self.apply_btn)
         root.addLayout(footer)
 
     # ---- 数据加载与可见范围 ----
@@ -584,9 +595,21 @@ class TimelineEditorPanel(QWidget):
 
     def _load_rows(self, *, force=True):
         """按可见时间范围加载四列步骤行；滚动/缩放时按内容签名跳过无变化重建。"""
-        self._display_rows = build_display_rows(
+        rows = build_display_rows(
             self._events, expanded_ids=frozenset(self._expanded_ids)
         )
+        if self._read_only:
+            # INVARIANT: one capability tuple drives row chips, context menu and
+            # keyboard editing. Read-only keeps viewing actions only.
+            view_caps = frozenset({"detail", "expand", "collapse", "preview"})
+            rows = [
+                replace(
+                    row,
+                    capability=tuple(c for c in row.capability if c in view_caps),
+                )
+                for row in rows
+            ]
+        self._display_rows = rows
         visible = self._visible_rows()
         signature = self._row_signature(visible)
         if not force and signature == getattr(self, "_visible_signature", None):
@@ -634,7 +657,7 @@ class TimelineEditorPanel(QWidget):
                 self.preview.scope_indices = frozenset()
         finally:
             self._restoring_selection = False
-        self.edit_wait_btn.setEnabled(bool(wait_gap_choices(self._events)))
+        self.edit_wait_btn.setEnabled(not self._read_only and bool(wait_gap_choices(self._events)))
         self._apply_column_widths()
         QTimer.singleShot(0, self, self._apply_column_widths)
         self._refresh_canvas()
@@ -707,6 +730,9 @@ class TimelineEditorPanel(QWidget):
 
     def _on_row_action(self, row_id, action):
         """行尾胶囊动作：按 row_id 定位，绝不读 _selected_id。"""
+        if self._read_only and action not in ("detail", "expand", "collapse"):
+            self.status.setText("结构非法录制仅可查看，不能编辑")
+            return
         if action == "detail":
             item = self._item_by_id(row_id)
             if item is not None:
@@ -773,6 +799,12 @@ class TimelineEditorPanel(QWidget):
         menu.exec(self.event_list.viewport().mapToGlobal(point))
 
     def keyPressEvent(self, event):
+        if self._read_only and (
+            event.key() == Qt.Key_Delete or event.matches(QKeySequence.Undo)
+        ):
+            self.status.setText("结构非法录制仅可查看，不能编辑或撤销")
+            event.accept()
+            return
         if event.key() == Qt.Key_Delete:
             row_id = self._selected_id
             row = self._row_by_id(row_id)
@@ -818,6 +850,9 @@ class TimelineEditorPanel(QWidget):
         self.status.setText("已更新折叠显示，事件未改变")
 
     def _commit(self, result):
+        if self._read_only:
+            self.status.setText("结构非法录制仅可查看，不能编辑")
+            return False
         if not result.ok:
             self.status.setText(f"未应用：{result.reason}")
             return False
@@ -828,6 +863,9 @@ class TimelineEditorPanel(QWidget):
         return True
 
     def _on_edit_position(self, row_id=None):
+        if self._read_only:
+            self.status.setText("结构非法录制仅可查看，不能编辑")
+            return
         from PySide6.QtWidgets import QInputDialog
 
         group = self._selected_group(row_id)
@@ -845,6 +883,9 @@ class TimelineEditorPanel(QWidget):
         self._commit(edit_click_position(self._events, group.id, x, y))
 
     def _on_edit_wait(self, *, boundary=None, row_id=None):
+        if self._read_only:
+            self.status.setText("结构非法录制仅可查看，不能编辑")
+            return
         from PySide6.QtWidgets import QInputDialog
 
         choices = wait_gap_choices(self._events)
@@ -871,6 +912,9 @@ class TimelineEditorPanel(QWidget):
         return next((g for g in self._groups if g.id == row.group_ids[0]), None)
 
     def _on_delete(self, row_id=None):
+        if self._read_only:
+            self.status.setText("结构非法录制仅可查看，不能删除")
+            return
         row = self._row_by_id(row_id or self._selected_id)
         if row is None or not row.group_ids:
             self.status.setText("请先选择一个可删除的动作")
@@ -878,6 +922,9 @@ class TimelineEditorPanel(QWidget):
         self._commit(delete_action(self._events, row.group_ids[0]))
 
     def _on_undo(self):
+        if self._read_only:
+            self.status.setText("结构非法录制仅可查看，不能撤销")
+            return
         if not self._undo_stack:
             self.status.setText("没有可撤销的修改")
             return
@@ -886,6 +933,9 @@ class TimelineEditorPanel(QWidget):
         self._reload()
 
     def _on_apply(self):
+        if self._read_only:
+            self.status.setText("结构非法录制仅可查看，不能应用")
+            return
         if not self.isEnabled():
             return
         errors = validate_edited_timeline(self._events)

@@ -10,12 +10,16 @@ from PySide6.QtWidgets import (
     QApplication,
     QLabel,
     QListWidget,
+    QStyleOptionViewItem,
     QWidget,
 )
 
+from . import task_row_metrics as row_metrics
 from .lifecycle import is_runtime_editing_locked
 from .task_list_mixins import DragGestureMixin, VirtualizationMixin
+from .task_list_mixins.geometry_probe import RowGeometryProbe
 from .task_list_mixins.scroll_preview import StepRowPreviewDelegate
+from .task_row_geometry import RowGeometry, geometry_signature
 
 
 class DropIndicatorOverlay(QWidget):
@@ -120,7 +124,7 @@ class DraggableListWidget(DragGestureMixin, VirtualizationMixin, QListWidget):
     VIRTUALIZATION_THRESHOLD = 80
     VIRTUAL_BUFFER_ROWS = 8
     VIRTUAL_REFRESH_INTERVAL_MS = 50
-    BASE_ROW_HEIGHT = 52
+    BASE_ROW_HEIGHT = row_metrics.BASE_ROW_HEIGHT
     MANUAL_DRAG_UPDATE_NS = 33_000_000
     AUTO_SCROLL_INTERVAL_MS = 40
     AUTO_SCROLL_MARGIN = 36
@@ -130,7 +134,20 @@ class DraggableListWidget(DragGestureMixin, VirtualizationMixin, QListWidget):
         # v1.1.20：滚动期同版式预览委托。只对未物化空行绘制，已有控件的行
         # 仍由 itemWidget 覆盖；委托只读、无定时器，随本列表销毁。
         self._preview_delegate = StepRowPreviewDelegate(self)
+        self._preview_delegate.actionTriggered.connect(self._on_preview_action)
+        self._preview_delegate.groupToggleRequested.connect(
+            self._on_preview_group_toggle
+        )
         self.setItemDelegate(self._preview_delegate)
+        # FR-SCROLL-20261204-001：主列表从初始化起统一按像素滚动。此前普通
+        # 列表沿用 Qt 默认 ScrollPerItem，仅展开行内时序面板时临时切换，关闭
+        # 又 resetVerticalScrollMode() 退回逐项；组首行高随共享度量（v1.1.38
+        # 为 84px，005 恢复紧凑行距后为 74px）时一格即跳过整行逻辑像素。
+        # 普通列表与时序面板共用同一滚动单位。
+        self.setVerticalScrollMode(QAbstractItemView.ScrollPerPixel)
+        # FR-INLINE-20261204-003：编辑只由字段命中的真实点击显式打开，禁用
+        # Qt 默认双击/F2 触发，避免 createEditor 收到无字段上下文的裸编辑请求。
+        self.setEditTriggers(QAbstractItemView.NoEditTriggers)
         self.setDragDropMode(QAbstractItemView.DragOnly)
         self.setDefaultDropAction(Qt.MoveAction)
         self.setSelectionMode(QAbstractItemView.ExtendedSelection)
@@ -147,6 +164,12 @@ class DraggableListWidget(DragGestureMixin, VirtualizationMixin, QListWidget):
         self._drop_indicator_key = None
         self._virtual_refreshing = False
         self._last_target_materialized = set()
+        # INVARIANT（FR-SCROLL-20261203-001）：真实控件绑定记录只登记当前
+        # itemWidget 挂载项，按 Python 项对象身份定位；重排/折叠后由
+        # QPersistentModelIndex 解析行号。激活集合只包含显式进入编辑的项，
+        # 视口扫描不再把选中或可见当作物化理由。
+        self._bound_row_items: dict[int, QPersistentModelIndex] = {}
+        self._activated_row_items: dict[int, QPersistentModelIndex] = {}
         # DESIGN（v1.1.19）：滚动条滑块拖动期用轻量摘要占位替代同步新建完整
         # TaskRow；按下时冻结目标集合保证快速往返可复用，松开后按最终视口补齐。
         # 与手动拖拽占位 _drag_placeholder_items 互斥，避免两套 item.setText 交叉覆盖。
@@ -176,8 +199,17 @@ class DraggableListWidget(DragGestureMixin, VirtualizationMixin, QListWidget):
         self.drag_source_badge.setAttribute(Qt.WA_TransparentForMouseEvents)
         self.drag_source_badge.hide()
         self._virtual_row_height = self.BASE_ROW_HEIGHT
-        self._virtual_min_row_height = 42
-        self._virtual_group_header_height = 32
+        self._virtual_min_row_height = row_metrics.MIN_ROW_HEIGHT
+        self._virtual_group_header_height = row_metrics.GROUP_HEADER_HEIGHT
+        # REVIEW-20261205-001：item 高度与预览倍率随行容器度量一起维护。
+        self._virtual_item_height = self.BASE_ROW_HEIGHT
+        self._virtual_scale = 1.0
+        # REVIEW-20261205-002：预览与真实行共用的实测几何；按
+        # geometry_signature 失效，测量走列表内真实行的物化/去物化路径。
+        self._row_geometry: RowGeometry | None = None
+        self._geometry_signature: tuple | None = None
+        self._geometry_probing = False
+        self._geometry_probe = RowGeometryProbe()
         self._virtual_refresh_timer = QTimer(self)
         self._virtual_refresh_timer.setSingleShot(True)
         self._virtual_refresh_timer.timeout.connect(self.refresh_virtual_widgets)
@@ -199,12 +231,17 @@ class DraggableListWidget(DragGestureMixin, VirtualizationMixin, QListWidget):
         self._press_button = None
         self._press_pos = None
         self._press_row = None
+        self._press_field_hit = None
         self._press_on_control = False
         self._press_modifiers = Qt.NoModifier
         self._press_was_selected = False
         self._gesture = None
         self.verticalScrollBar().valueChanged.connect(
             lambda _value: self.schedule_virtual_refresh()
+        )
+        # FR-INLINE-20261204-003：逐像素滚动时让字段编辑器跟随同一行的委托矩形。
+        self.verticalScrollBar().valueChanged.connect(
+            lambda _value: self._preview_delegate.sync_inline_editor_geometry()
         )
         # v1.1.19：滑块按下/移动/释放驱动轻量摘要占位与松手补齐。
         scroll_bar = self.verticalScrollBar()
@@ -219,10 +256,294 @@ class DraggableListWidget(DragGestureMixin, VirtualizationMixin, QListWidget):
         self.model().modelAboutToBeReset.connect(self.close_timeline_editor)
         # v1.1.20：切换方案（模型重置）时复位滚动拖动状态与预览缓存。
         self.model().modelAboutToBeReset.connect(self._reset_scroll_preview_state)
+        self.model().modelAboutToBeReset.connect(self._clear_row_bindings)
         self.model().rowsAboutToBeRemoved.connect(self._close_removed_timeline_editor)
 
     def selected_row_indexes(self):
         return [row for row in range(self.count()) if self.item(row).isSelected()]
+
+    # ------------------------------------------------------------------
+    # REVIEW-20261205-002：预览与真实行共用的实测几何
+    # ------------------------------------------------------------------
+    def current_geometry_signature(self) -> tuple:
+        application = QApplication.instance()
+        font = application.font() if application is not None else QFont()
+        stylesheet = application.styleSheet() if application is not None else ""
+        theme_mode = (
+            str(application.property("_fukua_theme_mode") or "")
+            if application is not None else ""
+        )
+        return geometry_signature(
+            getattr(self, "_virtual_scale", 1.0), theme_mode, font, stylesheet
+        )
+
+    def invalidate_row_geometry(self) -> None:
+        self._row_geometry = None
+        self._geometry_signature = None
+
+    def row_geometry(self) -> RowGeometry | None:
+        """返回当前倍率的实测几何；缺失时触发一次列表内测量。"""
+        return self.ensure_row_geometry()
+
+    def cached_row_geometry(self) -> RowGeometry | None:
+        """读取已发布几何，绘制和命中时不临时物化行。"""
+        return self._row_geometry
+
+    def ensure_row_geometry(self) -> RowGeometry | None:
+        if self._geometry_probing:
+            return self._row_geometry
+        signature = self.current_geometry_signature()
+        if self._row_geometry is not None and self._geometry_signature == signature:
+            return self._row_geometry
+        self._geometry_probing = True
+        try:
+            geometry = self._geometry_probe.measure(self)
+        finally:
+            self._geometry_probing = False
+        if geometry is None:
+            return None
+        self._row_geometry = geometry
+        self._geometry_signature = signature
+        self._apply_geometry_heights(geometry)
+        delegate = getattr(self, "_preview_delegate", None)
+        if delegate is not None and hasattr(delegate, "invalidate"):
+            delegate.invalidate()
+        self.viewport().update()
+        return geometry
+
+    def _apply_geometry_heights(self, geometry: RowGeometry) -> None:
+        """行容器/item 高度取实测值，其余（分组头）保持既有来源。"""
+        self._virtual_row_height = max(1, int(geometry.row_container_height))
+        self._virtual_item_height = max(
+            self._virtual_row_height, int(geometry.item_height)
+        )
+
+    # ------------------------------------------------------------------
+    # FR-SCROLL-20261203-001/002：实际绑定与显式激活记录
+    # ------------------------------------------------------------------
+    def _prune_recorded_rows(self, records, *, require_widget):
+        """Remove stale records and return their current physical rows."""
+
+        rows = set()
+        for key, index in list(records.items()):
+            if not index.isValid() or index.model() is not self.model():
+                records.pop(key, None)
+                continue
+            row = index.row()
+            item = self.item(row)
+            if item is None or self.row(item) != row:
+                records.pop(key, None)
+                continue
+            if require_widget and self.itemWidget(item) is None:
+                records.pop(key, None)
+                continue
+            rows.add(row)
+        return rows
+
+    def register_bound_row(self, item):
+        """Record a row whose ``itemWidget`` is genuinely attached."""
+
+        if item is None or self.itemWidget(item) is None:
+            return
+        index = self.indexFromItem(item)
+        if index.isValid():
+            self._bound_row_items[id(item)] = QPersistentModelIndex(index)
+
+    def unregister_bound_row(self, item):
+        if item is not None:
+            self._bound_row_items.pop(id(item), None)
+            self._activated_row_items.pop(id(item), None)
+
+    def mark_row_active(self, item):
+        """Pin an explicitly activated row as a materialization target."""
+
+        if item is None:
+            return
+        index = self.indexFromItem(item)
+        if index.isValid():
+            self._activated_row_items[id(item)] = QPersistentModelIndex(index)
+
+    def unmark_row_active(self, item):
+        if item is not None:
+            self._activated_row_items.pop(id(item), None)
+
+    def bound_rows(self):
+        """Current physical rows with a live itemWidget (bounded by design)."""
+
+        return self._prune_recorded_rows(self._bound_row_items, require_widget=True)
+
+    def activated_rows(self):
+        """Rows explicitly activated for editing; stale pins are discarded."""
+
+        return self._prune_recorded_rows(
+            self._activated_row_items, require_widget=True
+        )
+
+    def _clear_row_bindings(self):
+        self._bound_row_items.clear()
+        self._activated_row_items.clear()
+
+    def takeItem(self, row):
+        """Remove one row and drop preview cache for the deleted item.
+
+        B-02：行尾删除按钮走 ``takeItem``，不经过 dataChanged；必须立即
+        清掉该行的字段/图片路径，否则周期定时器会继续 stat 已删除行的图片。
+        """
+        item = super().takeItem(row)
+        delegate = self.itemDelegate()
+        prune = getattr(delegate, "prune_stale_fields", None)
+        if callable(prune):
+            prune()
+        return item
+
+    def _preview_hit(self, pos, *, whole_group_header=False):
+        item = self.itemAt(pos)
+        if item is None or self.itemWidget(item) is not None:
+            return None
+        index = self.indexFromItem(item)
+        delegate = self.itemDelegate()
+        if not hasattr(delegate, "hit_test"):
+            return None
+        option = QStyleOptionViewItem()
+        option.rect = self.visualRect(index)
+        option.palette = self.palette()
+        return delegate.hit_test(pos, option, index, whole_group_header=whole_group_header)
+
+    def group_id_at_viewport_position(self, pos):
+        """Read the group id under ``pos`` without activating/materializing."""
+
+        item = self.itemAt(pos)
+        if item is None:
+            return ""
+        widget = self.itemWidget(item)
+        if widget is not None:
+            getter = getattr(widget, "group_id_at_position", None)
+            if callable(getter):
+                return str(getter(widget.mapFrom(self.viewport(), pos)) or "")
+        hit = self._preview_hit(pos, whole_group_header=True)
+        if hit is not None and hit[0] == "group":
+            return str(hit[2] or "")
+        return ""
+
+    def _dispatch_preview_editor_event(self, event, index):
+        """Forward a real viewport event to the lightweight-row delegate.
+
+        INVARIANT：只有未物化行才进入这里；物化行的按钮仍走原生 QWidget 事件。
+        委托自行完成同一行同一命中的按下/释放配对，因此不会重复分发。
+        """
+
+        if not index.isValid():
+            return False
+        delegate = self.itemDelegate()
+        editor_event = getattr(delegate, "editorEvent", None)
+        if not callable(editor_event):
+            return False
+        option = QStyleOptionViewItem()
+        option.rect = self.visualRect(index)
+        option.palette = self.palette()
+        return bool(editor_event(event, self.model(), option, index))
+
+    def activate_row(self, item, field=None):
+        """Activate one lightweight row and focus the requested field."""
+
+        if item is None:
+            return None
+        # FR-INLINE-20261204-003：字段点击不再挂载完整 TaskRow。未物化行只在
+        # 命中的字段矩形上打开原位编辑器，整行继续由同一委托绘制，行高、列
+        # 边界与行尾按钮位置进入/退出编辑前后完全一致。
+        if field is not None and self.itemWidget(item) is None:
+            owner = self.window()
+            if is_runtime_editing_locked(owner):
+                return None
+            self.setCurrentItem(item)
+            return self._open_inline_field_editor(item, field)
+        # SAFETY：activate 只负责把一个真实控件挂到目标行；是否允许编辑由各
+        # 调用入口的运行锁判断（调试/只读查看在运行时仍可定位）。
+        owner = self.window()
+        self.mark_row_active(item)
+        ensure = getattr(owner, "ensure_task_item_widget", None)
+        widget = ensure(item) if callable(ensure) else self.itemWidget(item)
+        if widget is None:
+            return None
+        self.setCurrentItem(item)
+        if field == "type":
+            combo = getattr(widget, "type_combo", None)
+            if combo is not None:
+                combo.setFocus()
+                combo.showPopup()
+        elif field == "value":
+            value = getattr(widget, "value_input", None)
+            if value is not None:
+                value.setFocus()
+                value.selectAll()
+        elif field == "note":
+            # FR-NOTE-20261204-001：第一次点击轻量行备注区即物化目标行并聚焦
+            # 备注输入框。note_display 在关闭显示时被 set_note_display_visible
+            # 隐藏，但备注区此时也不绘制、不命中，故不会走到这里。
+            note = getattr(widget, "note_display", None)
+            if note is not None:
+                note.setFocus()
+                note.selectAll()
+        self.schedule_virtual_refresh()
+        return widget
+
+    def _open_inline_field_editor(self, item, field):
+        """Ask the shared preview delegate for a field-scoped inline editor."""
+
+        if item is None or is_runtime_editing_locked(self.window()):
+            return None
+        delegate = self.itemDelegate()
+        opener = getattr(delegate, "open_field_editor", None)
+        if not callable(opener):
+            return None
+        if not opener(self.indexFromItem(item), field):
+            return None
+        return delegate.active_field_editor()
+
+    def _on_preview_action(self, row, action):
+        item = self.item(row)
+        if item is None:
+            return
+        owner = self.window()
+        if is_runtime_editing_locked(owner):
+            return
+        # B-02：点击前再次确认图片可用；缺失时刷新状态并留在轻量行，
+        # 不物化完整 TaskRow，也不触发识别。
+        if action == "test":
+            delegate = self.itemDelegate()
+            check = getattr(delegate, "refresh_image_state_for_row", None)
+            if callable(check) and not check(row):
+                return
+        widget = self.activate_row(item)
+        if widget is None:
+            return
+        callbacks = {
+            "file": "select_file",
+            "template": "start_template_capture",
+            "test": "test_image_recognition",
+            "pick": "handle_pick_button",
+            "timeline": "open_timeline_recording",
+            "config": "open_custom_config",
+        }
+        if action == "delete":
+            delete = getattr(owner, "del_row", None)
+            if callable(delete):
+                delete(widget)
+            return
+        callback = getattr(widget, callbacks.get(action, ""), None)
+        if callable(callback):
+            callback()
+
+    def _on_preview_group_toggle(self, row, group_id):
+        if not group_id:
+            return
+        owner = self.window()
+        if is_runtime_editing_locked(owner):
+            return
+        editor = getattr(owner, "workflow_editor", None)
+        toggle = getattr(editor, "toggle_group_collapsed", None)
+        if callable(toggle):
+            toggle(group_id)
 
     def active_timeline_editor_item(self):
         index = self._timeline_editor_index
@@ -240,11 +561,14 @@ class DraggableListWidget(DragGestureMixin, VirtualizationMixin, QListWidget):
             return
         # 锚点可能已经换了行号，按关闭时的位置交回虚拟化回收。
         self._last_target_materialized.add(self.row(item))
+        self.unmark_row_active(item)
         self._timeline_editor_index = QPersistentModelIndex()
         widget = self.itemWidget(item)
         if widget is not None:
             widget.detach_timeline_editor()
-        self.resetVerticalScrollMode()
+        # FR-SCROLL-20261204-001：关闭行内时序面板后重申逐像素，避免回到
+        # Qt 默认逐项模式导致跨组标题时滑块一格跳过整组首行像素。
+        self.setVerticalScrollMode(QAbstractItemView.ScrollPerPixel)
         self.schedule_virtual_refresh()
 
     def _close_removed_timeline_editor(self, _parent, first, last):
@@ -292,6 +616,7 @@ class DraggableListWidget(DragGestureMixin, VirtualizationMixin, QListWidget):
         if summary is not None:
             item.setData(Qt.UserRole + 1, summary)
         self.removeItemWidget(item)
+        self.unregister_bound_row(item)
         # INVARIANT: removeItemWidget 不经过 refresh_virtual_widgets 的计数更新
         # 路径，必须显式失效 materialized 计数器，否则 materialized_row_count()
         # 高估（实测偏差 +1，违反 __init__ 中 DESIGN 注释声明的计数契约）。
@@ -328,8 +653,7 @@ class DraggableListWidget(DragGestureMixin, VirtualizationMixin, QListWidget):
                 event.accept()
                 return
             item = self.currentItem()
-            restore = getattr(owner, "ensure_task_item_widget", None)
-            widget = restore(item) if callable(restore) else self.itemWidget(item)
+            widget = self.activate_row(item)
             opener = getattr(widget, "open_custom_config", None)
             if callable(opener):
                 opener()
@@ -370,10 +694,23 @@ class DraggableListWidget(DragGestureMixin, VirtualizationMixin, QListWidget):
         item = self.itemAt(self._press_pos)
         self._press_row = self.row(item) if item is not None else None
         self._press_on_control = self._hit_control(self._press_pos)
+        self._press_field_hit = None
         if self._press_modifiers & (Qt.ControlModifier | Qt.ShiftModifier):
             self._gesture = "modifier"
             super().mousePressEvent(event)
             return
+        # FR-SCROLL-20261203-001/002：轻量行没有 QWidget 子控件，普通点击
+        # 不会经过 Qt 原生按钮派发。此处把 action/group 命中交给委托的
+        # editorEvent，由它维持按下状态并在释放时只发一次信号；Ctrl/Shift
+        # 已在上面保持原生多选，不进入控制区动作。
+        preview_hit = self._preview_hit(self._press_pos)
+        if preview_hit is not None and preview_hit[0] in ("action", "group"):
+            self._gesture = "preview-control"
+            self._dispatch_preview_editor_event(event, self.indexFromItem(item))
+            event.accept()
+            return
+        if preview_hit is not None and preview_hit[0] == "field":
+            self._press_field_hit = preview_hit
         if self._press_on_control:
             self._gesture = "control"
             super().mousePressEvent(event)
@@ -414,6 +751,14 @@ class DraggableListWidget(DragGestureMixin, VirtualizationMixin, QListWidget):
             return
         if self._gesture in ("modifier", "control", "box"):
             super().mouseMoveEvent(event)
+            return
+        if self._gesture == "preview-control":
+            item = self.item(self._press_row) if self._press_row is not None else None
+            if item is not None:
+                self._dispatch_preview_editor_event(
+                    event, self.indexFromItem(item)
+                )
+            event.accept()
             return
         if self._gesture == "box-pending":
             pos = self._event_pos(event)
@@ -467,6 +812,15 @@ class DraggableListWidget(DragGestureMixin, VirtualizationMixin, QListWidget):
             super().mouseReleaseEvent(event)
             self._gesture = None
             return
+        if self._gesture == "preview-control":
+            item = self.item(self._press_row) if self._press_row is not None else None
+            if item is not None:
+                self._dispatch_preview_editor_event(
+                    event, self.indexFromItem(item)
+                )
+            self._gesture = None
+            event.accept()
+            return
         if self._gesture == "box-pending":
             if not (event.buttons() & Qt.LeftButton):
                 # The drag never crossed the threshold, so the native rubber
@@ -482,6 +836,15 @@ class DraggableListWidget(DragGestureMixin, VirtualizationMixin, QListWidget):
                 else:
                     self.clearSelection()
                     self.setCurrentItem(None)
+                hit = self._press_field_hit
+                release_hit = self._preview_hit(self._event_pos(event))
+                if (
+                    hit is not None
+                    and hit[0] == "field"
+                    and hit == release_hit
+                    and self.item(self._press_row) is item
+                ):
+                    self._open_inline_field_editor(item, hit[1])
             self._gesture = None
             event.accept()
             return
@@ -497,14 +860,57 @@ class DraggableListWidget(DragGestureMixin, VirtualizationMixin, QListWidget):
                 self.clearSelection()
                 item.setSelected(True)
                 self.setCurrentItem(item, QItemSelectionModel.ClearAndSelect)
+                hit = self._press_field_hit
+                release_hit = self._preview_hit(self._event_pos(event))
+                if (
+                    hit is not None
+                    and hit[0] == "field"
+                    and hit == release_hit
+                    and self.item(self._press_row) is item
+                ):
+                    self._open_inline_field_editor(item, hit[1])
             self._gesture = None
             event.accept()
             return
         super().mouseReleaseEvent(event)
 
+    def _release_activation_without_keep(self):
+        """Drop explicit activation once focus/dialog/picker/editor no longer needs it."""
+
+        focus = QApplication.focusWidget()
+        for key, index in list(self._activated_row_items.items()):
+            if not index.isValid():
+                self._activated_row_items.pop(key, None)
+                continue
+            row = index.row()
+            item = self.item(row)
+            widget = self.itemWidget(item) if item is not None else None
+            if widget is None:
+                self._activated_row_items.pop(key, None)
+                continue
+            dialog = getattr(widget, "config_dialog", None)
+            picker = getattr(widget, "coordinate_picker", None)
+            keeps = bool(
+                (focus is not None and (focus is widget or widget.isAncestorOf(focus)))
+                or (dialog is not None and dialog.isVisible())
+                or (picker is not None and picker.isVisible())
+                or item is self.active_timeline_editor_item()
+            )
+            try:
+                keeps = keeps or bool(
+                    hasattr(widget, "timeline_editor")
+                    and widget.timeline_editor is not None
+                )
+            except RuntimeError:
+                keeps = False
+            if not keeps:
+                self._activated_row_items.pop(key, None)
+                self.schedule_virtual_refresh()
+
     def focusOutEvent(self, event):
         if getattr(self, "_drag_active", False):
             self.cancel_manual_drag()
+        self._release_activation_without_keep()
         super().focusOutEvent(event)
 
     def hideEvent(self, event):
@@ -528,8 +934,12 @@ class DraggableListWidget(DragGestureMixin, VirtualizationMixin, QListWidget):
         if callable(clear):
             clear()
         delegate = getattr(self, "_preview_delegate", None)
-        if delegate is not None and hasattr(delegate, "invalidate"):
-            delegate.invalidate()
+        if delegate is not None:
+            discard = getattr(delegate, "discard_inline_editor", None)
+            if callable(discard):
+                discard()
+            if hasattr(delegate, "invalidate"):
+                delegate.invalidate()
 
     def paintEvent(self, event):
         self._paint_list(event)

@@ -10,7 +10,7 @@ settings that may become relevant again. See ADR 0025.
 import logging
 import os
 
-from PySide6.QtCore import QEvent, Qt
+from PySide6.QtCore import QEvent, QSize, Qt
 from PySide6.QtWidgets import (
     QAbstractButton,
     QAbstractSpinBox,
@@ -42,6 +42,7 @@ from ..workflow_metadata import normalize_step_note
 # 摘要实现已迁到无 Qt 依赖的 workflow_summary（ADR 0040）；此处重导出以保持
 # ``from fukua_rpa.ui.task_row import task_drag_summary`` 的既有调用方可用。
 from ..workflow_summary import task_drag_summary
+from . import task_row_metrics as row_metrics
 from .lifecycle import widget_is_alive
 from .task_row_binding import apply_task_row_data, collect_task_row_data
 from .task_row_controllers import TaskConfigDialogController, TemplateCaptureController
@@ -67,7 +68,8 @@ class TaskRow(TaskRowConfigCapabilityMixin, TaskRowEditHistoryMixin, TaskRowPick
     def __init__(self, delete_callback, settings_mode="simple"):
         super().__init__()
         self.setObjectName("taskRow")
-        self.setMinimumHeight(42)
+        # FR-LAYOUT-20261204-002：不再用 42px 最小值参与行高竞争；真实行
+        # sizeHint 直接取主列表的虚拟行度量（见下方 sizeHint），物化不再变高。
         self.parent_item = None
         self.timeline_editor = None
         self._list_captured = False
@@ -91,6 +93,34 @@ class TaskRow(TaskRowConfigCapabilityMixin, TaskRowEditHistoryMixin, TaskRowPick
         self.custom_data = task_data_defaults()
 
         build_task_row_view(self, delete_callback)
+
+    def sizeHint(self):
+        """Return the same pixel height the lightweight delegate draws.
+
+        FR-LAYOUT-20261204-002：真实行不再由 QHBoxLayout 自己的 42px 暗示行高，
+        而是读取所属列表的 ``virtual_row_size_hint`` / ``group_row_size_hint``。
+        这样普通步骤与组首行只有一个高度来源，滚动前后、物化前后一致；
+        005 按 v1.1.33 视觉基准把普通行恢复为 42px 紧凑行距。
+        用户主动展开行内时序编辑器时，才在该共享高度之上叠加编辑面板高度。
+        """
+        height = row_metrics.BASE_ROW_HEIGHT
+        item = getattr(self, "parent_item", None)
+        view = None
+        if widget_is_alive(item):
+            try:
+                view = item.listWidget()
+            except RuntimeError:
+                view = None
+        if view is not None:
+            presentation = item.data(Qt.UserRole + 2)
+            if isinstance(presentation, dict):
+                height = int(view.group_row_size_hint(presentation).height())
+            else:
+                height = int(view.virtual_row_size_hint().height())
+        editor = getattr(self, "timeline_editor", None)
+        if editor is not None and not editor.isHidden():
+            height = max(height, int(super().sizeHint().height()))
+        return QSize(0, max(1, int(height)))
 
     def open_timeline_recording(self):
         item = self.parent_item
@@ -258,11 +288,23 @@ class TaskRow(TaskRowConfigCapabilityMixin, TaskRowEditHistoryMixin, TaskRowPick
         self.setProperty("selected", bool(selected))
         self.style().unpolish(self)
         self.style().polish(self)
+        # FR-LAYOUT-20261204-002：样式重抛会使布局再次失效，立即激活避免
+        # 选中/取消选中后备注列边界与轻量预览错位。
+        layout = getattr(self, "layout", None)
+        if callable(getattr(layout, "invalidate", None)):
+            layout.invalidate()
+            layout.activate()
         self.update()
 
     def resizeEvent(self, event):
         super().resizeEvent(event)
         self._sync_note_column_width()
+        # 首帧 setItemWidget 后 Qt 才把控件调整到 item 宽度；此时必须激活
+        # 布局，否则备注列仍停留在按旧宽度计算的 180px 位置。
+        layout = getattr(self, "layout", None)
+        if callable(getattr(layout, "activate", None)):
+            layout.invalidate()
+            layout.activate()
 
     def _sync_note_column_width(self):
         """Keep values aligned while optional buttons consume note space.
@@ -277,11 +319,53 @@ class TaskRow(TaskRowConfigCapabilityMixin, TaskRowEditHistoryMixin, TaskRowPick
             minimum, maximum = 0, 16_777_215
         else:
             row_width = max(0, self.controls_widget.width())
-            minimum = maximum = max(180, int(row_width * 0.42))
+            note_min_width = max(0, int(self.note_display.minimumWidth()))
+            # REVIEW-20261205-002：真实行与轻量预览共用 value_note_split()。
+            # 100% 时 note 最小宽为 NOTE_MIN_WIDTH，不进入上限分支，
+            # pinned 仍为 max(180, int(row_width * 0.42))；高倍率下
+            # region - note_min 恒等于 _available_value_width()。
+            pinned, _note_width = row_metrics.value_note_split(
+                row_width,
+                self._available_value_width() + note_min_width,
+                show_note=True,
+                note_min_width=note_min_width,
+                apply_cap=note_min_width > row_metrics.NOTE_MIN_WIDTH,
+            )
+            minimum = maximum = max(0, pinned)
         if self.value_input.minimumWidth() != minimum:
             self.value_input.setMinimumWidth(minimum)
         if self.value_input.maximumWidth() != maximum:
             self.value_input.setMaximumWidth(maximum)
+
+    def _available_value_width(self):
+        """当前行扣除其它可见控件与 note 最小宽后，value 可用的最大宽度。"""
+        layout = getattr(self, "layout", None)
+        if layout is None or not callable(getattr(layout, "itemAt", None)):
+            return 16_777_215
+        margins = layout.contentsMargins()
+        spacing = max(0, int(layout.spacing()))
+        others = []
+        for index in range(layout.count()):
+            entry = layout.itemAt(index)
+            widget = entry.widget() if entry is not None else None
+            if widget is None or widget.isHidden():
+                continue
+            if widget is self.value_input or widget is self.note_display:
+                continue
+            others.append(widget)
+        fixed = sum(
+            max(widget.minimumWidth(), widget.minimumSizeHint().width())
+            for widget in others
+        )
+        gaps = spacing * max(0, len(others) + 1)
+        available = (
+            self.controls_widget.width()
+            - margins.left()
+            - margins.right()
+            - fixed
+            - gaps
+        )
+        return max(0, available - max(0, self.note_display.minimumWidth()))
 
     def sync_data(self):
         text = self.type_combo.currentText()

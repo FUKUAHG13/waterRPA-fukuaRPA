@@ -11,6 +11,7 @@
 4. 解锁态下修改照常执行。
 """
 
+import json
 import os
 import tempfile
 import unittest
@@ -384,6 +385,99 @@ class ScheduledTasksLockGuardTests(QtCallbackGuardMixin, unittest.TestCase):
                 editor._on_save()
                 add_task.assert_not_called()
             warn.assert_called_once()
+
+
+    # ------------------------------------------------------------------
+    # REVIEW-20261202-003：未来版本只读保护（非运行锁）
+    # ------------------------------------------------------------------
+    def _future_service(self, tmp):
+        task = _task()
+        with open(
+            os.path.join(tmp, "scheduled_tasks.json"), "w", encoding="utf-8"
+        ) as fh:
+            json.dump(
+                {"schema_version": 999, "tasks": [task.to_dict()]},
+                fh,
+                ensure_ascii=False,
+            )
+        service = _service(tmp)
+        return service
+
+    def _future_window(self, tmp):
+        service = self._future_service(tmp)
+        window = ScheduledTasksWindow(
+            service,
+            lambda: [("profile-1", "报表方案")],
+            lambda _profile: None,
+            QSettings(os.path.join(tmp, "config.ini"), QSettings.IniFormat),
+        )
+        self.addCleanup(dispose_widget, self.app, window)
+        window.show()
+        self.app.processEvents()
+        return service, window
+
+    def test_future_version_shows_banner_and_disables_mutations(self):
+        with tempfile.TemporaryDirectory() as tmp, mock.patch(
+            "fukua_rpa.ui.scheduled_tasks_window.QMessageBox.information"
+        ) as info:
+            service, window = self._future_window(tmp)
+            self.assertIs(getattr(service, "persistence_blocked", None), True)
+            banner = getattr(window, "_read_only_banner", None)
+            self.assertIsNotNone(banner)
+            self.assertTrue(banner.isVisible())
+            self.assertFalse(window._btn_new.isEnabled())
+            self.assertFalse(window._btn_toggle.isEnabled())
+            self.assertFalse(window._btn_import.isEnabled())
+            self.assertTrue(window._btn_refresh.isEnabled())
+            self.assertTrue(window._btn_export.isEnabled())
+
+            with (
+                mock.patch(
+                    "fukua_rpa.ui.scheduled_tasks_window.ScheduledTaskEditor"
+                ) as editor_cls,
+                mock.patch.object(service, "set_enabled_many") as set_many,
+                mock.patch(
+                    "fukua_rpa.ui.scheduled_tasks_mixins.import_export.QFileDialog"
+                ) as fd,
+            ):
+                window._on_new()
+                window._open_editor("schedule-1")
+                window._on_toggle_selected()
+                window._on_import()
+                editor_cls.assert_not_called()
+                set_many.assert_not_called()
+                fd.getOpenFileName.assert_not_called()
+                self.assertGreaterEqual(info.call_count, 4)
+
+    def test_future_version_keeps_clear_history_usable(self):
+        """S-20261202-002: 只读保护只针对任务文件，运行历史仍可清除。"""
+        with tempfile.TemporaryDirectory() as tmp, mock.patch(
+            "fukua_rpa.ui.scheduled_tasks_window.QMessageBox.information"
+        ):
+            service, window = self._future_window(tmp)
+            with mock.patch.object(service, "clear_history") as clear:
+                window._clear_history_guarded()
+            clear.assert_called_once()
+
+    def test_normal_integer_version_has_no_read_only_banner(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            service = _service(tmp)
+            service.add_task(_task())
+            window = ScheduledTasksWindow(
+                service,
+                lambda: [("profile-1", "报表方案")],
+                lambda _profile: None,
+                QSettings(os.path.join(tmp, "config.ini"), QSettings.IniFormat),
+            )
+            self.addCleanup(dispose_widget, self.app, window)
+            window.show()
+            self.app.processEvents()
+            banner = getattr(window, "_read_only_banner", None)
+            if banner is not None:
+                self.assertFalse(banner.isVisible())
+            self.assertTrue(window._btn_new.isEnabled())
+            self.assertTrue(window._btn_toggle.isEnabled())
+            self.assertTrue(window._btn_import.isEnabled())
 
 
 class ScheduledTasksToggleSelectedBatchTests(QtCallbackGuardMixin, unittest.TestCase):

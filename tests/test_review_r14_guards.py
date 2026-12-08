@@ -372,6 +372,61 @@ class ForceExitPromptTests(unittest.TestCase):
         schedule.assert_not_called()
 
 
+class ShutdownExceptionTests(unittest.TestCase):
+    """Saving failure while a worker runs must still arm the 15s force-exit path."""
+
+    def _host(self):
+        from PySide6.QtWidgets import QMainWindow, QWidget
+
+        host = QMainWindow()
+        host.setCentralWidget(QWidget())
+        self.addCleanup(dispose_widget, APP, host)
+        host.worker = mock.Mock()
+        host.worker.isRunning.return_value = True
+        host.run_controller = mock.Mock()
+        host._close_state_saved = True
+        host.scheduled_service = None
+        host.integrity_worker = None
+        host.report_worker = None
+        return host
+
+    def _close_with_save_error(self, host, schedule):
+        from fukua_rpa.ui.controllers import shutdown_controller as sc
+
+        controller = sc.ShutdownController(host)
+        event = mock.Mock()
+        with mock.patch.object(sc, "safe_close", side_effect=RuntimeError("save boom")):
+            controller.close_event(event)
+        return event
+
+    def test_exception_running_arms_same_safe_stop_state(self):
+        from fukua_rpa.ui.controllers import shutdown_controller as sc
+
+        host = self._host()
+        with mock.patch.object(sc, "schedule_widget_callback") as schedule:
+            event = self._close_with_save_error(host, schedule)
+        self.assertTrue(host._close_after_worker)
+        self.assertTrue(host._shutdown_watchdog_started)
+        schedule.assert_called_once_with(host, sc.FORCE_EXIT_PROMPT_MS, sc.prompt_force_exit)
+        host.run_controller.stop.assert_called_once_with()
+        self.assertFalse(host.centralWidget().isEnabled())
+        self.assertIn("正在安全停止脚本", host.windowTitle())
+        event.ignore.assert_called_once_with()
+        event.accept.assert_not_called()
+
+    def test_repeated_close_does_not_reset_force_exit_timer(self):
+        from fukua_rpa.ui.controllers import shutdown_controller as sc
+
+        host = self._host()
+        with mock.patch.object(sc, "schedule_widget_callback") as schedule:
+            first = self._close_with_save_error(host, schedule)
+            second = self._close_with_save_error(host, schedule)
+        self.assertEqual(schedule.call_count, 1)
+        self.assertEqual(host.run_controller.stop.call_count, 2)
+        first.ignore.assert_called_once_with()
+        second.ignore.assert_called_once_with()
+
+
 class ForceExitBoundedTests(unittest.TestCase):
     """缺口 (a)：有界性与子进程过滤此前零测试。"""
 

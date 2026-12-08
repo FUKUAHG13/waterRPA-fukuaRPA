@@ -25,6 +25,7 @@ from fukua_rpa.recording_raw import (
     prepare_raw_events,
 )
 from fukua_rpa.validation import validate_recording_segments, validate_task_list_all
+from fukua_rpa.workflow_document import reassign_timing_group_ids
 
 LEFT = COMMAND_BY_NAME["左键单击"].code
 SYSTEM_KEY = COMMAND_BY_NAME["系统按键"].code
@@ -263,6 +264,44 @@ class RawSegmentValidationTests(unittest.TestCase):
             {"type": SYSTEM_KEY, "value": "a", "key_action": "up",
              "fidelity": "raw", "timing_group_id": "s1", "step_disabled": True},
         ]
+        self.assertEqual(validate_recording_segments(steps), [])
+
+    def test_non_raw_row_breaks_segment(self):
+        # FR-20261201-002: 非录制行是运行期段边界；两侧同 sid 的 down/up 不得互相配对。
+        steps = [
+            {"type": SYSTEM_KEY, "value": "a", "key_action": "down",
+             "fidelity": "raw", "timing_group_id": "s1"},
+            {"type": LEFT, "mouse_action": "click", "value": "x,y"},
+            {"type": SYSTEM_KEY, "value": "a", "key_action": "up",
+             "fidelity": "raw", "timing_group_id": "s1"},
+        ]
+        errs = validate_recording_segments(steps)
+        self.assertTrue(any("第 1 步" in e and "仍有未松开" in e for e in errs))
+        self.assertTrue(any("第 3 步" in e and "孤立松开" in e for e in errs))
+
+    def test_disabled_row_does_not_break_pair(self):
+        # 禁用行不是配对行本身：运行期不派发，不切断 s1 的 down/up。
+        steps = [
+            {"type": SYSTEM_KEY, "value": "a", "key_action": "down",
+             "fidelity": "raw", "timing_group_id": "s1"},
+            {"type": SYSTEM_KEY, "value": "b", "key_action": "repeat",
+             "fidelity": "raw", "timing_group_id": "s2", "step_disabled": True},
+            {"type": SYSTEM_KEY, "value": "a", "key_action": "up",
+             "fidelity": "raw", "timing_group_id": "s1"},
+        ]
+        self.assertEqual(validate_recording_segments(steps), [])
+
+    def test_copy_reassigns_segment_id_and_still_valid(self):
+        steps = [
+            {"type": SYSTEM_KEY, "value": "a", "key_action": "down",
+             "fidelity": "raw", "timing_group_id": "s1"},
+            {"type": SYSTEM_KEY, "value": "a", "key_action": "up",
+             "fidelity": "raw", "timing_group_id": "s1"},
+        ]
+        reassign_timing_group_ids(steps)
+        sids = {str(step["timing_group_id"]) for step in steps}
+        self.assertEqual(len(sids), 1)
+        self.assertNotIn("s1", sids)
         self.assertEqual(validate_recording_segments(steps), [])
 
 

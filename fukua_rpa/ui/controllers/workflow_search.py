@@ -126,7 +126,11 @@ class WorkflowSearchMixin:
         )
         task_list.scrollToItem(item, QAbstractItemView.PositionAtCenter)
         task_list.schedule_virtual_refresh(immediate=True)
-        self.host.ensure_task_item_widget(item)
+        activate = getattr(task_list, "activate_row", None)
+        if callable(activate):
+            activate(item)
+        else:
+            self.host.ensure_task_item_widget(item)
         self.host.update_selection_highlight(force=True)
         return True
 

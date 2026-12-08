@@ -103,14 +103,21 @@ def edit_timeline_recording(controller, row=None):
         return False
 
     source_task = controller._task_data_at(rows[0])
-    editable, _viewable, source_label, status_reason = timeline_edit_status(source_task)
-    if not editable:
+    editable, viewable, source_label, status_reason = timeline_edit_status(source_task)
+    read_only = not editable
+    if read_only and not viewable:
         QToolTip.showText(QCursor.pos(), status_reason, host)
         return False
     if active_editor is not None and active_editor.has_changes():
         QToolTip.showText(QCursor.pos(), "请先应用或取消当前录制草稿", host)
         return False
-    row_widget = host.ensure_task_item_widget(item)
+    task_list = host.task_list
+    activate = getattr(task_list, "activate_row", None)
+    row_widget = (
+        activate(item)
+        if callable(activate)
+        else host.ensure_task_item_widget(item)
+    )
     if row_widget is None or row_widget.controls_widget.isHidden():
         return False
 
@@ -122,7 +129,11 @@ def edit_timeline_recording(controller, row=None):
         return False
 
     profile_name = host.current_profile_name
-    panel = TimelineEditorPanel(source_task)
+    panel = TimelineEditorPanel(
+        source_task,
+        read_only=read_only,
+        status_reason=status_reason if read_only else "",
+    )
 
     def is_active():
         return (
@@ -175,7 +186,10 @@ def edit_timeline_recording(controller, row=None):
             )
 
     panel.cancelRequested.connect(cancel)
-    panel.applyRequested.connect(apply)
+    # SAFETY: structurally invalid timelines are viewable only; never connect
+    # their panel to the write-back path.
+    if editable:
+        panel.applyRequested.connect(apply)
     task_list.close_timeline_editor()
     task_list.pin_timeline_editor(item)
     row_widget.mount_timeline_editor(panel)

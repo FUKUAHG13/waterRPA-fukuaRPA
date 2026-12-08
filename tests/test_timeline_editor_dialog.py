@@ -70,6 +70,34 @@ class TimelineEditorPanelTests(unittest.TestCase):
         dlg.event_list.setCurrentItem(dlg.event_list.topLevelItem(row))
         self.app.processEvents()
 
+    def test_read_only_panel_filters_all_edit_paths(self):
+        """Structurally invalid timelines are viewable but never writable."""
+        task = _raw_task()
+        task["input_events"][0]["t"] = -1
+        panel = TimelineEditorPanel(
+            task, read_only=True, status_reason="第 1 个事件时间超出 0～86400 秒"
+        )
+        self.addCleanup(panel.deleteLater)
+        before = panel.edited_events()
+        emitted = []
+        panel.applyRequested.connect(lambda events: emitted.append(events))
+
+        self.assertTrue(panel.apply_btn.isHidden())
+        self.assertTrue(panel.undo_btn.isHidden())
+        self.assertTrue(panel.edit_wait_btn.isHidden())
+        chips = panel.event_list.topLevelItem(0).data(3, Qt.UserRole + 1) or ()
+        chip_actions = {action for action, _label in chips}
+        self.assertFalse(chip_actions & {"edit_pos", "edit_wait", "delete"})
+
+        row_id = panel.event_list.topLevelItem(0).data(0, Qt.UserRole)
+        panel._on_row_action(row_id, "delete")
+        panel._on_row_action(row_id, "edit_pos")
+        QTest.keyClick(panel, Qt.Key_Delete)
+        QTest.keyClick(panel, Qt.Key_Z, Qt.ControlModifier)
+        panel._on_apply()
+        self.assertEqual(emitted, [])
+        self.assertEqual(panel.edited_events(), before)
+
     def test_same_window_has_timeline_list_and_preview(self):
         self.assertIsNotNone(self.dlg.findChild(__import__(
             "PySide6.QtWidgets", fromlist=["QWidget"]

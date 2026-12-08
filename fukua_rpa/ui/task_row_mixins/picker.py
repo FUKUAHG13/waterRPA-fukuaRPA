@@ -12,6 +12,7 @@ from PySide6.QtWidgets import QDialog, QMessageBox
 
 from ...task_model import parse_coordinate_text
 from ..input_tools import CoordinatePickerUI, KeyCaptureDialog
+from ..lifecycle import widget_is_alive
 
 logger = logging.getLogger(__name__)
 
@@ -85,6 +86,19 @@ class TaskRowPickerMixin:
         """Clear the picker reference only if it is the current one."""
         if getattr(self, "coordinate_picker", None) is picker:
             self.coordinate_picker = None
+            parent_item = getattr(self, "parent_item", None)
+            task_list = None
+            if widget_is_alive(parent_item):
+                try:
+                    task_list = parent_item.listWidget()
+                except RuntimeError:
+                    task_list = None
+            unmark = getattr(task_list, "unmark_row_active", None)
+            if callable(unmark):
+                unmark(parent_item)
+            schedule = getattr(task_list, "schedule_virtual_refresh", None)
+            if callable(schedule):
+                schedule()
 
     def on_window_picked(self, value):
         self.coordinate_picker = None

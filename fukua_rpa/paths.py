@@ -55,8 +55,10 @@ def _directory_is_writable(path: str) -> bool:
 def runtime_path_info() -> RuntimePathInfo:
     """Detect and cache the install/data directory pair for this runtime.
 
-    Detection order: source checkout → portable (install dir writable) →
-    portable_forced (flag file present) → %LOCALAPPDATA% fallback.
+    Detection order: source checkout → read portable.flag → if install dir is
+    writable, return portable_forced when the flag exists else portable → if
+    the flag exists but the install dir is not writable, raise RuntimeError →
+    otherwise fall back to %LOCALAPPDATA%.
 
     Returns:
         A frozen RuntimePathInfo with resolved directories and mode label.

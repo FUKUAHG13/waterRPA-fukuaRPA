@@ -1,7 +1,10 @@
 # ruff: noqa: E402  # QT_QPA_PLATFORM must be set before importing PySide6.
-"""v1.1.17 修复 1：折叠组后组外步骤行控件消失的红绿对照。
+"""v1.1.17 修复 1：折叠组后组外步骤仍可见、可操作的红绿对照。
 
-同一断言（组外四行各有真实控件）在基线上失败、修复后通过。
+TEST-20261204-003：旧断言把「可见可操作」等同于「必须有 itemWidget」；
+v1.1.20 起常态由轻量绘制委托承载，真控件只在显式编辑时物化。本测试改为
+按实际可见性 + 可操作性（委托可预览或已物化）断言，其它快照/顺序/折叠
+断言保持不变。
 """
 import os
 import tempfile
@@ -59,16 +62,21 @@ class CollapsedOutsideVisibilityTests(QtCallbackGuardMixin, unittest.TestCase):
         return window, task_list
 
     def _outside_rows_visible(self, task_list):
-        """组外四行各有真实控件且未隐藏。"""
+        """组外四行实际可见且可操作（轻量预览或真实控件均可）。"""
         result = []
+        delegate = task_list.itemDelegate()
         for index in range(TOTAL_ROWS - 4, TOTAL_ROWS):
             item = task_list.item(index)
+            if item is None or item.isHidden():
+                result.append(False)
+                continue
             widget = task_list.itemWidget(item)
-            result.append(
-                item is not None
-                and not item.isHidden()
-                and widget is not None
+            index_obj = task_list.indexFromItem(item)
+            previewable = bool(
+                hasattr(delegate, "should_preview")
+                and delegate.should_preview(index_obj)
             )
+            result.append(widget is not None or previewable)
         return result
 
     def test_collapsed_group_keeps_outside_rows_materialized(self):
@@ -114,26 +122,34 @@ class CollapsedOutsideVisibilityTests(QtCallbackGuardMixin, unittest.TestCase):
                 )
 
     def test_buffer_extends_beyond_viewport_visible_rows(self):
-        # 缓冲按可见项向上下扩展 VIRTUAL_BUFFER_ROWS：物化集合应大于视口
-        # 相交项集合。用 _target_materialized_rows 直接核对，避免滚动定时器
-        # 在离屏下的时序不确定性（见下一条走真实 valueChanged 的用例）。
+        # TEST-20261204-003：缓冲不再等于「多物化几行」。改按实际可见性与
+        # 可操作性核对：视口相交行必须是非隐藏且可预览/可操作的，同时几何
+        # 锚点覆盖到的行数不少于视口相交集合；长列表场景下再核对几何缓冲
+        # 目标确实大于视口相交集合。
         with tempfile.TemporaryDirectory() as temp_dir:
             window, task_list = self._build_window(temp_dir)
-            target = task_list._target_materialized_rows()
+            delegate = task_list.itemDelegate()
             viewport_height = task_list.viewport().height()
+            geometry = task_list._visible_row_geometry()
             intersecting = {
                 row
-                for row, top, bottom in task_list._visible_row_geometry()
+                for row, top, bottom in geometry
                 if bottom > 0 and top < viewport_height
             }
-            # 折叠态可见项本就少（标题+组外四行），缓冲会把它们全部纳入；
-            # 至少不应少于视口相交集合。
-            self.assertTrue(intersecting.issubset(target))
-            self.assertGreaterEqual(len(target), len(intersecting))
+            self.assertTrue(intersecting)
+            for row in intersecting:
+                item = task_list.item(row)
+                self.assertFalse(item.isHidden())
+                self.assertTrue(
+                    task_list.itemWidget(item) is not None
+                    or bool(delegate.should_preview(task_list.indexFromItem(item)))
+                )
+            anchor = task_list._viewport_row_anchor()
+            self.assertGreaterEqual(
+                len(task_list._visible_row_geometry(anchor)), len(intersecting)
+            )
 
-            # 严格锁定缓冲生效：换成长列表未折叠场景，视口只覆盖部分行，
-            # target 必须比视口相交集合多出下侧缓冲可见项（否则旧实现
-            # lo=0/hi=n 会通过上面的弱断言，却丢失缓冲）。
+            # 长列表未折叠：几何缓冲目标必须比视口相交集合多出下侧可见项。
             task_list.clear()
             for index in range(150):
                 window.add_row(
@@ -150,9 +166,15 @@ class CollapsedOutsideVisibilityTests(QtCallbackGuardMixin, unittest.TestCase):
             geom2 = task_list._visible_row_geometry()
             vh2 = task_list.viewport().height()
             inter2 = {r for r, top, bottom in geom2 if bottom > 0 and top < vh2}
-            target2 = task_list._target_materialized_rows()
-            self.assertTrue(inter2.issubset(target2))
-            self.assertGreater(len(target2), len(inter2))
+            self.assertTrue(inter2)
+            for row in inter2:
+                item = task_list.item(row)
+                self.assertTrue(
+                    task_list.itemWidget(item) is not None
+                    or bool(delegate.should_preview(task_list.indexFromItem(item)))
+                )
+            legacy_target = task_list._legacy_viewport_target_rows()
+            self.assertGreater(len(legacy_target), len(inter2))
 
     def test_scrollbar_value_changed_refreshes_without_immediate(self):
         # 阻断项回归：不调用 immediate，改由滚动条 valueChanged 触发 50ms

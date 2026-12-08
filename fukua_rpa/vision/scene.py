@@ -38,6 +38,22 @@ def _scene_backend_switched(anchor, current) -> bool:
     return bool(before) and bool(after) and before != after
 
 
+def _fingerprint_backend_available(scene) -> bool:
+    """指纹采集的原生后端是否可用（含运行级熔断判定）。
+
+    FR-20261130-003: 采集侧与等待侧共用同一判定，避免熔断后一侧已回退 PIL、
+    另一侧仍按原生节奏轮询。DXGI 场景变化判定是另一能力，不在此函数内。
+    """
+    native = getattr(scene, "native_core", None)
+    return bool(
+        getattr(scene, "use_native_core", True)
+        and not getattr(scene, "_native_disabled_for_run", False)
+        and native
+        and native.available
+        and getattr(native, "has_scene_fingerprint", False)
+    )
+
+
 def _scene_change_result(anchor, previous, current, sensitivity):
     """Return the first changed comparison between anchor/previous and current.
 
@@ -122,14 +138,9 @@ class VisionSceneMixin:
         started_ns = time.perf_counter_ns()
         signatures = []
         try:
-            native = getattr(self, "native_core", None)
-            use_native_fingerprint = bool(
-                getattr(self, "use_native_core", True)
-                and not getattr(self, "_native_disabled_for_run", False)
-                and native
-                and native.available
-                and getattr(native, "has_scene_fingerprint", False)
-            )
+            use_native_fingerprint = _fingerprint_backend_available(self)
+            # 原生指纹能力可用时才取句柄用于实际采集；判定本身由共用函数负责。
+            native = getattr(self, "native_core", None) if use_native_fingerprint else None
             if use_native_fingerprint:
                 regions = self._native_physical_regions(search_regions)
                 if regions is None:
@@ -432,13 +443,7 @@ class VisionSceneMixin:
             "balanced": 0.10,
             "sensitive": 0.07,
         }[sensitivity]
-        native = getattr(self, "native_core", None)
-        if not (
-            getattr(self, "use_native_core", True)
-            and native
-            and native.available
-            and getattr(native, "has_scene_fingerprint", False)
-        ):
+        if not _fingerprint_backend_available(self):
             interval = max(interval, 0.25)
         previous = anchor
         first_check = True

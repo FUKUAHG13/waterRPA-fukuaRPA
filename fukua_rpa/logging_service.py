@@ -1,5 +1,6 @@
 """Non-blocking file/UI logging and the process-level exception hook."""
 
+import contextlib
 import os
 import queue
 import sys
@@ -562,7 +563,12 @@ def global_exception_handler(exception_type, value, traceback_object) -> None:
     _append_direct(formatted)
     # 仅向 stderr 输出已脱敏的安全报告（safe_exception_report 已剥离凭据/路径等
     # 敏感片段）；不再回退到 sys.__excepthook__，避免完整 traceback 泄露到控制台。
-    sys.stderr.write(formatted + "\n")
+    # SAFETY: 冻结 windowed 构建中 sys.stderr 为 None（见 win32_api 同类守卫）；
+    # 脱敏报告已先落盘，stderr 不可用时不得让 excepthook 自身二次抛错。
+    stderr = getattr(sys, "stderr", None)
+    if stderr is not None:
+        with contextlib.suppress(Exception):
+            stderr.write(formatted + "\n")
 
 
 def threading_exception_handler(args) -> None:

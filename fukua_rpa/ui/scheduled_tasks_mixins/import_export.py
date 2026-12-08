@@ -16,7 +16,8 @@ class ImportExportMixin:
     """Plan import / export actions (2 methods)."""
 
     def _on_import(self) -> None:
-        if self._deny_while_locked():  # UIC15：运行中禁止导入计划
+        # UIC15：运行中禁止导入计划；REVIEW-20261202-003：任务文件只读保护同样拦截。
+        if self._deny_mutation():
             return
         path, _ = QFileDialog.getOpenFileName(
             self, "导入计划", "", "JSON 文件 (*.json);;所有文件 (*.*)"

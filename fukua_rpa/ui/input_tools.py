@@ -1410,11 +1410,14 @@ class HookThread(QThread):
                 # WM_XBUTTONDOWN/UP：侧键不在支持范围，标记录制不完整。
                 self.raw_unsupported = True
             if wParam == 0x0207 and self.capture_mode == "raw": # WM_MBUTTONDOWN
+                # 中键尚无定义的可回放模型，与侧键/横向滚轮同机制拒绝整段录制。
+                self.raw_unsupported = True
                 now = self._event_time()
                 with self.events_lock:
                     self._append_raw_event([now, "mouse", "middle", "down", x, y])
                     self._raw_mouse_down.add("middle")
             elif wParam == 0x0208 and self.capture_mode == "raw": # WM_MBUTTONUP
+                self.raw_unsupported = True
                 now = self._event_time()
                 with self.events_lock:
                     self._append_raw_event([now, "mouse", "middle", "up", x, y])
@@ -1765,7 +1768,7 @@ class RecorderUI(QWidget):
             return
         if unsupported:
             self.append_recording_log(
-                "原样回放录制：录到不支持的输入（侧键、横向滚轮或未支持按键），"
+                "原样回放录制：录到不支持的输入（侧键、中键、横向滚轮或未支持按键），"
                 "录制不完整，未生成步骤，请重新录制。"
             )
             self.restore_main_window()
@@ -1906,6 +1909,12 @@ class CoordinatePickThread(QThread):
         self.stop()
 
     def mouse_handler(self, nCode, wParam, lParam):
+        # SAFETY/FR-013: 右键取消会置位 stop_event；配对的 WM_RBUTTONUP 必须在
+        # stop_event 早退之前按标志吞掉，否则目标窗口收到无配对按下的抬起并合成
+        # WM_CONTEXTMENU。仅吞掉配对抬起，未配对的孤立抬起仍须透传。
+        if nCode >= 0 and wParam == 0x0205 and self._rbutton_swallow_up:
+            self._rbutton_swallow_up = False
+            return 1
         if self.stop_event.is_set():
             return win32_hook_backend.call_next(None, nCode, wParam, lParam)
         if nCode >= 0:
@@ -1924,15 +1933,6 @@ class CoordinatePickThread(QThread):
             if emit_position:  # ~60fps throttle
                 self._last_emit_time = now
                 self.pos_signal.emit(x, y)
-
-            if nCode >= 0 and wParam == 0x0205 and self._rbutton_swallow_up:
-                # SAFETY/FR-013: 右键取消必须成对吞掉按下与抬起。cancel() 会置位
-                # stop_event，因此抬起若留给下方 "stop_event → call_next" 分支，目标
-                # 窗口会收到一个没有配对按下的 WM_RBUTTONUP；Windows 的 DefWindowProc
-                # 会据此合成 WM_CONTEXTMENU，表现为"右键取消取点器时目标程序弹出右键
-                # 菜单"。故抬起判定必须放在 stop_event 早退之前。
-                self._rbutton_swallow_up = False
-                return 1
 
             if wParam == 0x0204:  # WM_RBUTTONDOWN
                 # FR-013: 抬起必须由本标志单独吞掉，否则会落到 stop_event 分支

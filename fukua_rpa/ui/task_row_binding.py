@@ -6,7 +6,7 @@ import copy
 from ..commands import COMMAND_BY_CODE, command_code, command_names
 from ..constants import TASK_TYPE_MULTI_IMAGE_ACTION, TASK_TYPE_SCROLL, TASK_TYPE_UNTIL, TASK_TYPE_WAIT
 from ..multi_image_actions import multi_image_action_summary
-from ..task_model import TASK_DATA_DEFAULTS, until_condition_summary
+from ..task_model import TASK_DATA_DEFAULTS, task_data_defaults, until_condition_summary
 from ..workflow_summary import unsupported_action_label as _unsupported_action_label
 
 
@@ -132,3 +132,33 @@ def collect_task_row_data(row):
         {k: copy.deepcopy(v) for k, v in row.custom_data.items() if not k.startswith("_")}
     )
     return data
+
+
+def normalize_lightweight_task_data(data):
+    """Apply the same defaults a TaskRow would materialize, without Qt widgets.
+
+    v1.1.33 materialized short-list rows immediately; item data therefore
+    already contained ``TASK_DATA_DEFAULTS`` before snapshots were captured.
+    Lightweight insertion must preserve that data contract so activating a row
+    never changes the workflow snapshot.
+    """
+
+    source = data if isinstance(data, dict) else {}
+    result = task_data_defaults()
+    for key, value in source.items():
+        result[key] = copy.deepcopy(value)
+    raw_type = source.get("type", 1.0)
+    try:
+        task_type = float(raw_type)
+    except (TypeError, ValueError):
+        task_type = None
+    value = str(result.get("value", "") or "")
+    if task_type in [TASK_TYPE_WAIT, TASK_TYPE_SCROLL] and not value:
+        result["value"] = "0"
+    elif task_type == TASK_TYPE_UNTIL:
+        result["value"] = until_condition_summary(result)
+    elif task_type == TASK_TYPE_MULTI_IMAGE_ACTION:
+        result["value"] = multi_image_action_summary(
+            result.get("multi_image_actions", [])
+        )
+    return result

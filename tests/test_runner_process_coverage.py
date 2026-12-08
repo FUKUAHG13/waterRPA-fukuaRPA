@@ -11,6 +11,7 @@ from __future__ import annotations
 import os
 import threading
 import unittest
+from pathlib import Path
 from unittest import mock
 
 os.environ.setdefault("QT_QPA_PLATFORM", "offscreen")
@@ -1203,6 +1204,87 @@ class TestMain(unittest.TestCase):
             os, "environ", {"FUKUARPA_RUNNER_AUTH": auth}
         ), self.assertRaises(SystemExit):
             main([])
+
+
+class ChildPluginServicesTests(unittest.TestCase):
+    """FR-20261130-002: 子进程插件注册表/宿主注入的三态行为断言。"""
+
+    def setUp(self):
+        from fukua_rpa.plugin_actions import (
+            get_plugin_registry,
+            set_plugin_registry,
+        )
+        from fukua_rpa.plugin_host_client import (
+            get_plugin_host_client,
+            set_plugin_host_client,
+        )
+
+        self._get_registry = get_plugin_registry
+        self._set_registry = set_plugin_registry
+        self._get_client = get_plugin_host_client
+        self._set_client = set_plugin_host_client
+        self._saved_registry = get_plugin_registry()
+        self._saved_client = get_plugin_host_client()
+        # 冻结基对象无此入口：守卫导入使红侧为干净断言失败而非收集错误。
+        try:
+            from fukua_rpa.runner.process import _install_child_plugin_services
+        except ImportError:  # pragma: no cover - 仅修复前走到
+            _install_child_plugin_services = None
+        self._install = _install_child_plugin_services
+
+    def tearDown(self):
+        self._set_registry(self._saved_registry)
+        self._set_client(self._saved_client)
+
+    @staticmethod
+    def _request(plugin_id: str, action_id: str):
+        import time
+
+        from fukua_rpa.plugin_protocol import PluginRequest
+
+        return PluginRequest(
+            run_id="probe",
+            step_id="1",
+            plugin_id=plugin_id,
+            action_id=action_id,
+            deadline_ns=time.monotonic_ns() + 30_000_000_000,
+            payload={},
+        )
+
+    def test_child_plugin_services_three_states(self):
+        from fukua_rpa.constants import APP_VERSION
+        from fukua_rpa.plugin_host_client import PluginHostClient
+
+        request = self._request("browser-automation", "browser_navigate")
+
+        # 态一：未注入 → 明确返回「插件注册表不可用」。
+        self._set_registry(None)
+        self._set_client(PluginHostClient())
+        unavailable = self._get_client().call(request)
+        self.assertFalse(unavailable.ok)
+        self.assertEqual(unavailable.error, "插件注册表不可用")
+
+        # 修复入口必须存在；冻结基对象在此干净失败，红侧归因来自注入缺失。
+        self.assertIsNotNone(
+            self._install, "缺少子进程插件服务注入入口 _install_child_plugin_services"
+        )
+        root = str(Path(__file__).resolve().parents[1])
+        registry = self._install(root)
+
+        # 态二：注入后注册表非空，已安装样本动作返回 ok=True。
+        self.assertIsNotNone(self._get_registry())
+        self.assertIs(registry, self._get_registry())
+        installed = self._get_client().call(request)
+        self.assertTrue(installed.ok, installed.error)
+
+        # 态三：注入后未知 ID 的错误与「注册表不可用」可区分。
+        unknown = self._get_client().call(
+            self._request("nonexistent-plugin", "any_action")
+        )
+        self.assertFalse(unknown.ok)
+        self.assertNotEqual(unknown.error, "插件注册表不可用")
+        self.assertIn("未知插件", unknown.error)
+        self.assertEqual(registry.app_version, APP_VERSION)
 
 
 if __name__ == "__main__":

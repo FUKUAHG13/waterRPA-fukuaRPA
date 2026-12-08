@@ -582,6 +582,8 @@ class ModernUiTests(QtCallbackGuardMixin, unittest.TestCase):
             self.assertEqual(row.value_input.text(), "20,20")
             self.assertEqual(len(window.undo_stack), 1)
             window.undo_task_change()
+            # 撤销恢复轻量行；验证数据时经显式入口激活目标行。
+            window.task_list.activate_row(window.task_list.item(0))
             restored = window.task_list.itemWidget(window.task_list.item(0))
             self.assertEqual(restored.value_input.text(), "10,10")
 

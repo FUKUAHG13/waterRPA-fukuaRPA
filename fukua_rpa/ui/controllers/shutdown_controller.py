@@ -152,18 +152,7 @@ class ShutdownController:
 
             worker = getattr(host, "worker", None)
             if worker and worker.isRunning():
-                host._close_after_worker = True
-                # 2026-10-21 裁定 ②：从**首次**请求停止起 15 秒后提供强制退出入口；
-                # 重复关窗不得重置期限（用标记位守护）。
-                if not getattr(host, "_shutdown_watchdog_started", False):
-                    host._shutdown_watchdog_started = True
-                    _arm_force_exit_prompt(host)
-                host.run_controller.stop()
-                host.centralWidget().setEnabled(False)
-                host.setWindowTitle(
-                    f"{PRODUCT_NAME} {APP_VERSION} - 正在安全停止脚本…"
-                )
-                event.ignore()
+                _begin_running_shutdown(host, event)
                 return
             host.feedback_controller.close_all()
             if host.mapping_backend is not None:
@@ -181,8 +170,7 @@ class ShutdownController:
                     critical=True,
                 )
                 # 只 ignore 而不停止，会让用户反复点关闭却毫无反应（R16 ①）。
-                host.run_controller.stop()
-                event.ignore()
+                _begin_running_shutdown(host, event)
                 return
             write_log(
                 f"退出前保存异常: {safe_error_name(error)}",
@@ -227,6 +215,25 @@ class ShutdownController:
 
 #: 停止 worker 后等待多久提供「强制退出」入口（裁定 ②）。
 FORCE_EXIT_PROMPT_MS = 15_000
+
+
+def _begin_running_shutdown(host, event) -> None:
+    """Put the host into the agreed safe-stop state while a worker is running.
+
+    2026-10-21 裁定 ②：从首次请求停止起 15 秒后提供强制退出入口。Both the
+    normal and exception paths must share this state so a failed save cannot
+    leave the user without a force-exit option.
+    """
+    host._close_after_worker = True
+    if not getattr(host, "_shutdown_watchdog_started", False):
+        host._shutdown_watchdog_started = True
+        _arm_force_exit_prompt(host)
+    host.run_controller.stop()
+    host.centralWidget().setEnabled(False)
+    host.setWindowTitle(
+        f"{PRODUCT_NAME} {APP_VERSION} - 正在安全停止脚本…"
+    )
+    event.ignore()
 
 
 def _arm_force_exit_prompt(host) -> None:

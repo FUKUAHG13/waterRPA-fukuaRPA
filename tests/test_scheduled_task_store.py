@@ -163,6 +163,49 @@ class TestScheduledTaskStore(unittest.TestCase):
         self.assertEqual(on_disk["schema_version"], 999)
         self.assertEqual(len(on_disk["tasks"]), 1)
 
+    def test_external_schema_version_shapes_are_rejected_without_overwrite(self):
+        """REVIEW-20261202-003: only supported int versions may be loaded."""
+        import json as _json
+
+        task = _make_task()
+        self.store.add(task)
+        original_tasks = [t.to_dict() for t in self.store.all()]
+        for version in (None, 1.0, -1, "99", True, [1]):
+            with self.subTest(version=version):
+                data = {"schema_version": version, "tasks": original_tasks}
+                with open(self.tasks_path, "w", encoding="utf-8") as fh:
+                    _json.dump(data, fh, ensure_ascii=False)
+                with open(self.tasks_path, "rb") as fh:
+                    before = fh.read()
+                reloaded = ScheduledTaskStore(self.tasks_path, self.history_path)
+                self.assertTrue(reloaded._future_version_rejected)
+                self.assertEqual(reloaded.all(), [])
+                reloaded.add(_make_task(name="external-only"))
+                with open(self.tasks_path, "rb") as fh:
+                    after = fh.read()
+                self.assertEqual(after, before)
+
+    def test_persistence_blocked_property_tracks_future_version(self):
+        """REVIEW-20261202-003: 只读保护状态必须是公开只读属性。"""
+        self.assertFalse(self.store.persistence_blocked)
+        task = _make_task()
+        self.store.add(task)
+        data = {
+            "schema_version": 999,
+            "tasks": [t.to_dict() for t in self.store.all()],
+        }
+        with open(self.tasks_path, "w", encoding="utf-8") as fh:
+            json.dump(data, fh, ensure_ascii=False)
+        with open(self.tasks_path, "rb") as fh:
+            before = fh.read()
+        reloaded = ScheduledTaskStore(self.tasks_path, self.history_path)
+        self.assertTrue(reloaded.persistence_blocked)
+        # 既有内存编辑语义保持不变；_save_tasks 仍跳过覆盖。
+        reloaded.add(_make_task(name="memory-only"))
+        self.assertTrue(reloaded.persistence_blocked)
+        with open(self.tasks_path, "rb") as fh:
+            self.assertEqual(fh.read(), before)
+
     def test_update_persists(self):
         task = _make_task(enabled=True)
         self.store.add(task)

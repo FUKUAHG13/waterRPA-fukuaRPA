@@ -56,6 +56,30 @@ def test_global_exception_handler_only_safe_report():
     assert "SECRET_MARKER_XYZ_123" not in out
 
 
+def test_global_exception_handler_without_stderr(tmp_path, monkeypatch):
+    """FR-20261130-001: 冻结 windowed 构建 sys.stderr 为 None 时处理器不得二次抛错。"""
+    from fukua_rpa import logging_service as ls
+
+    crash_log = tmp_path / "crash.log"
+    monkeypatch.setattr(ls, "current_log_path", lambda: str(crash_log))
+    monkeypatch.setattr(sys, "stderr", None)
+
+    try:
+        try:
+            raise ValueError("SECRET_STDERR_NONE_MARKER_987")
+        except ValueError:
+            # 关键断言：stderr 为 None 时不得抛出 AttributeError。
+            ls.global_exception_handler(*sys.exc_info())
+    finally:
+        monkeypatch.undo()
+
+    # 脱敏报告仍先落盘，且证明处理器完整走完。
+    assert crash_log.exists()
+    report = crash_log.read_text(encoding="utf-8")
+    assert "!!! 严重崩溃 !!!" in report
+    assert "SECRET_STDERR_NONE_MARKER_987" not in report
+
+
 def test_loop_val_capped():
     from fukua_rpa.run_config import RunConfigError, _parse_loop_fields
 

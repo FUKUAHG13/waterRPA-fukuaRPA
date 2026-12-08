@@ -18,6 +18,7 @@ logger = logging.getLogger(__name__)
 
 import contextlib  # noqa: E402
 
+from fukua_rpa.constants import APP_VERSION  # noqa: E402
 from fukua_rpa.engine import RPAEngine  # noqa: E402
 from fukua_rpa.log_policy import LOG_RUN  # noqa: E402
 from fukua_rpa.logging_service import (  # noqa: E402
@@ -30,6 +31,15 @@ from fukua_rpa.logging_service import (  # noqa: E402
     write_log,
 )
 from fukua_rpa.native_services import build_runtime_service_catalog  # noqa: E402
+
+# FR-20261130-002: 子进程进程内注入插件注册表/宿主，与主进程同口径。
+from fukua_rpa.plugin_actions import set_plugin_registry  # noqa: E402
+from fukua_rpa.plugin_host_client import (  # noqa: E402
+    PluginHostClient,
+    set_plugin_host_client,
+)
+from fukua_rpa.plugin_host_process import PluginHostProcess  # noqa: E402
+from fukua_rpa.plugin_registry import PluginRegistry  # noqa: E402
 from fukua_rpa.privacy import private_error_text, safe_error_name  # noqa: E402
 from fukua_rpa.run_config import RunRequest  # noqa: E402
 from fukua_rpa.worker import FailsafeWatchdog  # noqa: E402
@@ -339,6 +349,20 @@ def _control_loop(
         stop_event.set()
 
 
+def _install_child_plugin_services(base_dir: str) -> PluginRegistry:
+    """在 Runner 子进程按主进程同口径注入插件注册表与宿主。
+
+    目录固定 ``base_dir/plugins``，与主进程 ``init_scheduler_and_plugins`` 一致；
+    不新增 IPC 载荷字段，保持 IPC v3 版本化边界。宿主仍为 P2 离线桩，不执行
+    任意第三方代码；仅让插件动作步骤与进程内后端同语义。
+    """
+    plugins_dir = os.path.join(base_dir, "plugins")
+    registry = PluginRegistry(plugins_dir, APP_VERSION)
+    set_plugin_registry(registry)
+    set_plugin_host_client(PluginHostClient(PluginHostProcess(registry)))
+    return registry
+
+
 def run_isolated_runner(pipe_name: str, auth_hex: str) -> int:
     """Connect to the parent via named pipe and execute the full Runner lifecycle.
 
@@ -448,6 +472,9 @@ def run_isolated_runner(pipe_name: str, auth_hex: str) -> int:
         register_processed_log_sink(processed_log_sink)
 
         request = RunRequest.create(tasks, config, profile_name)
+        # FR-20261130-002: 子进程注入插件注册表/宿主，位置在 base_dir 确定之后、
+        # RPAEngine 构造之前，与主进程 init_scheduler_and_plugins 同口径。
+        _install_child_plugin_services(base_dir)
         engine = RPAEngine(base_dir=base_dir, defer_backends=False)
         engine.run_log_context = dict(run_log_context)
         health_state.update(engine=engine)

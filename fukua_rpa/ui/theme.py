@@ -44,6 +44,49 @@ INPUT_PANEL_TITLE = (23, 32, 51)
 INPUT_PANEL_BODY = (55, 65, 81)
 INPUT_PANEL_MUTED = (79, 93, 117)
 
+# REVIEW-20261204-005：主步骤行轻量委托复刻 v1.1.33 QSS 所需语义色。
+# 委托只读这些 token，颜色单一来源仍在本文件，避免 UI 业务代码硬编码色值。
+TASK_ROW_VISUAL_COLORS = {
+    "light": {
+        "row_bg": "#FFFFFF",
+        "row_border": "#D7DCE3",
+        "selected_bg": "#EFF5FF",
+        "selected_border": "#3B82F6",
+        "field_bg": "#FFFFFF",
+        "field_border": "#C9D0DA",
+        "text": "#172033",
+        "muted": "#667085",
+        "placeholder": "#98A2B3",
+        "group_border": "#B8D0F6",
+        "group_bg": ("#EAF2FF", "#F0F5FC", "#F5F7FB"),
+        "group_title": "#174EA6",
+        "group_bar": ("#93B4F5", "#6FA0EC", "#4E86DD"),
+        "button_ghost_text": "#475467",
+        "button_tonal_bg": "#FFFFFF",
+        "button_tonal_border": "#B8CFF2",
+        "button_tonal_text": "#1E4F91",
+    },
+    "dark": {
+        "row_bg": "#1B1F27",
+        "row_border": "#3B4351",
+        "selected_bg": "#1E304A",
+        "selected_border": "#5C9AFF",
+        "field_bg": "#1B1F27",
+        "field_border": "#4A5565",
+        "text": "#E6EAF0",
+        "muted": "#9EA8B8",
+        "placeholder": "#7D8796",
+        "group_border": "#486C9B",
+        "group_bg": ("#203653", "#263342", "#292F38"),
+        "group_title": "#B8D4FF",
+        "group_bar": ("#486C9B", "#5C82B4", "#78AFFF"),
+        "button_ghost_text": "#B7C0CE",
+        "button_tonal_bg": "#1B1F27",
+        "button_tonal_border": "#3F5F8C",
+        "button_tonal_text": "#B8D4FF",
+    },
+}
+
 # Startup-splash semantic colors (FR-20260809-0701): the splash screen renders
 # before the main theme applies, but its palette must still be single-sourced
 # here so a theme change propagates instead of leaving hard-coded hex in
@@ -1362,12 +1405,11 @@ class _PerScreenFontRefresh(QObject):
         if application is None:
             return
         for widget in application.topLevelWidgets():
-            handle = widget.windowHandle() if isinstance(widget, QWidget) else None
-            if (
-                widget.isVisible()
-                and handle is not None
-                and handle.screen() is screen
-            ):
+            # A refresh callback can destroy another window in this snapshot.
+            if not isValid(widget) or not widget.isVisible():
+                continue
+            handle = widget.windowHandle()
+            if handle is not None and handle.screen() is screen:
                 self.refresh_widget(widget)
 
     def refresh_all(self) -> None:
@@ -1377,7 +1419,7 @@ class _PerScreenFontRefresh(QObject):
         for widget in application.topLevelWidgets():
             # Constructors can call apply_modern_theme() before fixed sizes and
             # layouts exist. Show/WinIdChange will establish the real baseline.
-            if widget.isVisible():
+            if isValid(widget) and widget.isVisible():
                 self.refresh_widget(widget)
 
     def refresh_widget(self, widget: QWidget) -> None:

@@ -301,5 +301,156 @@ class RawHandlerDispatchTests(unittest.TestCase):
         self.assertEqual(timing.buttons, [])
 
 
+class BoundaryDispatchTests(unittest.TestCase):
+    """REVIEW-20261202-004: branch/call boundaries release held raw inputs."""
+
+    class _Backend:
+        def __init__(self):
+            self.calls = []
+
+        def key_down(self, key):
+            self.calls.append(("backend_key_down", key))
+
+        def key_up(self, key):
+            self.calls.append(("backend_key_up", key))
+
+        def move_to(self, x, y, duration=0):
+            self.calls.append(("move_to", x, y))
+
+    @classmethod
+    def _down(cls, key="a", sid="s1", **extra):
+        task = _key_task("down", key=key, sid=sid)
+        task.update(extra)
+        return task
+
+    @classmethod
+    def _run(cls, tasks, *, loop_mode="单次", loop_val=1):
+        from fukua_rpa.engine import RPAEngine
+
+        with mock.patch.object(RPAEngine, "set_high_priority", lambda _self: None):
+            engine = RPAEngine()
+        engine.log_level = -1
+        engine.detect_delay = 0
+        engine.settlement_wait = 0
+        engine.load_and_precompute = lambda _tasks: True
+        engine.loop_mode = loop_mode
+        engine.loop_val = loop_val
+        backend = cls._Backend()
+        engine.input_backend = backend
+        timing = engine._recording_timing
+        calls = []
+        skip_checks = []
+
+        def key_down(key):
+            calls.append(("down", key, list(timing.pressed)))
+            if key not in engine._injected_keys:
+                engine._injected_keys.append(key)
+            backend.key_down(key)
+            return True
+
+        def key_up(key):
+            calls.append(("up", key, list(timing.pressed)))
+            if key in engine._injected_keys:
+                engine._injected_keys.remove(key)
+            backend.key_up(key)
+            return True
+
+        def wait(seconds, stop_requested=None):
+            calls.append(("wait", round(float(seconds), 3)))
+            return True
+
+        original_skip = engine._task_skipped_for_loop
+
+        def skip_spy(task, index, loop_count, entry_reason="sequential"):
+            skip_checks.append(
+                (index, tuple(timing.pressed), entry_reason)
+            )
+            return original_skip(task, index, loop_count, entry_reason)
+
+        engine._tracked_key_down = key_down
+        engine._tracked_key_up = key_up
+        engine._wait_interruptibly = wait
+        engine._send_key_repeat = lambda key: True
+        engine._task_skipped_for_loop = skip_spy
+        engine.run_tasks(tasks)
+        return {
+            "calls": calls,
+            "skip_checks": skip_checks,
+            "final_pressed": list(timing.pressed),
+        }
+
+    def test_sequential_same_sid_rows_keep_hold(self):
+        result = self._run([self._down("a"), self._down("b")])
+        downs = [c for c in result["calls"] if c[0] == "down"]
+        self.assertEqual([c[1] for c in downs], ["a", "b"])
+        self.assertEqual(downs[1][2], ["a"])
+        second_down = next(
+            i for i, c in enumerate(result["calls"])
+            if c[0] == "down" and c[1] == "b"
+        )
+        self.assertEqual(
+            [c for c in result["calls"][:second_down] if c[0] == "up"], []
+        )
+
+    def test_branch_to_disabled_target_releases_before_skip(self):
+        result = self._run([
+            self._down("a", success_jump="3"),
+            _key_task("up", "a"),
+            self._down("b", step_disabled=True),
+        ])
+        target_checks = [c for c in result["skip_checks"] if c[0] == 2]
+        self.assertTrue(target_checks)
+        self.assertEqual(target_checks[0][1], ())
+        self.assertIn("a", [c[1] for c in result["calls"] if c[0] == "up"])
+        self.assertEqual(result["final_pressed"], [])
+
+    def test_branch_to_loop_range_skipped_target_releases_before_skip(self):
+        result = self._run([
+            self._down("a", success_jump="3"),
+            _key_task("up", "a"),
+            self._down("b", step_loop_start="2"),
+        ])
+        target_checks = [c for c in result["skip_checks"] if c[0] == 2]
+        self.assertTrue(target_checks)
+        self.assertEqual(target_checks[0][1], ())
+        self.assertEqual(result["final_pressed"], [])
+
+    def test_call_to_non_raw_target_releases_before_wait(self):
+        result = self._run([
+            self._down("a", call_step="2"),
+            {"type": 5.0, "value": "0"},
+            _key_task("up", "a"),
+        ])
+        target_checks = [c for c in result["skip_checks"] if c[0] == 1]
+        self.assertTrue(target_checks)
+        self.assertEqual(target_checks[0][1], ())
+        up_index = next(
+            i for i, c in enumerate(result["calls"]) if c[0] == "up" and c[1] == "a"
+        )
+        wait_index = next(
+            i for i, c in enumerate(result["calls"]) if c[0] == "wait"
+        )
+        self.assertLess(up_index, wait_index)
+
+    def test_call_to_skipped_target_releases_before_skip(self):
+        result = self._run([
+            self._down("a", call_step="2"),
+            self._down("b", step_disabled=True),
+        ])
+        target_checks = [c for c in result["skip_checks"] if c[0] == 1]
+        self.assertTrue(target_checks)
+        self.assertEqual(target_checks[0][1], ())
+        self.assertEqual(result["final_pressed"], [])
+
+    def test_loop_rollover_releases_before_second_round(self):
+        result = self._run(
+            [self._down("a")], loop_mode="指定次数", loop_val=2
+        )
+        downs = [c for c in result["calls"] if c[0] == "down"]
+        self.assertEqual(len(downs), 2)
+        self.assertEqual(downs[1][2], [])
+        self.assertIn("a", [c[1] for c in result["calls"] if c[0] == "up"])
+
+
 if __name__ == "__main__":
     unittest.main()

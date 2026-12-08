@@ -400,6 +400,11 @@ class JumpResolverMixin:
             step was skipped or is not executable.
         """
         task = tasks[target_index]
+        # INVARIANT: a call is a segment boundary regardless of the target being
+        # raw, non-raw, skipped or debug-blocked. Close before any skip check.
+        timing = getattr(self, "_recording_timing", None)
+        if timing is not None:
+            timing.close_segment_if_active(self, reason="调用边界")
         if self._task_skipped_for_loop(
             task,
             target_index,

@@ -71,6 +71,7 @@ from .plugin_actions import validate_plugin_action_fields
 from .run_config import EngineRunConfig, RunConfigError
 from .task_model import (
     config_bool,
+    effective_use_grayscale,
     normalize_coord_step_direction,
     parse_coordinate_sequence,
     parse_coordinate_text,
@@ -254,6 +255,7 @@ class TaskListValidator:
     ) -> str | None:
         # DESIGN: validate the same effective copy the engine receives. Stale
         # drafts for another action must neither block this run nor be erased.
+        source_task = task
         task = effective_task_settings(task)
         raw_task_type = task.get("type")
         if raw_task_type is None:
@@ -280,9 +282,16 @@ class TaskListValidator:
                 global_scale_values, global_use_gray, global_confidence,
             )
         if task_type in (TASK_TYPE_UNTIL, TASK_TYPE_WAIT_WINDOW) or task_type in (TASK_TYPE_WAIT, TASK_TYPE_SCROLL):
+            # Until conditions still honour the stored step-level grayscale
+            # draft even though the effective copy suppresses image settings.
+            wait_use_gray = (
+                effective_use_grayscale(source_task, global_use_gray)
+                if task_type == TASK_TYPE_UNTIL
+                else global_use_gray
+            )
             return self._validate_wait_task(
                 task, step_no, task_type, value, task_count,
-                global_scale_values, global_use_gray,
+                global_scale_values, wait_use_gray,
             )
         if task_type in (
             TASK_TYPE_SET_VARIABLE,
@@ -1230,11 +1239,15 @@ class TaskListValidator:
                     except (TypeError, ValueError):
                         return f"第 {step_no} 步【直到条件成立】的条件{condition_no}{label}必须在 {minimum:g} 到 {maximum:g} 之间！"
             if mode in ("图片出现", "图片消失"):
-                valid, reason = template_detail_status(image, global_use_gray)
+                # DESIGN: precheck must use the same effective grayscale as the
+                # runtime policy; a step-level custom gray can invalidate a
+                # template that looks safe under the global setting.
+                use_gray = global_use_gray
+                valid, reason = template_detail_status(image, use_gray)
                 if not valid:
                     return f"第 {step_no} 步【直到条件成立】的条件{condition_no}模板不安全：{reason}"
                 budget_error = self._add_template_budget(
-                    image, global_use_gray, global_scale_values, step_no
+                    image, use_gray, global_scale_values, step_no
                 )
                 if budget_error:
                     return budget_error
@@ -1287,9 +1300,10 @@ def validate_recording_segments(
 ) -> list[str]:
     """Validate cross-row constraints of v1.1.16 raw playback segments.
 
-    Consecutive steps sharing a non-empty ``timing_group_id`` form one recording
-    segment. Within a segment, key/mouse ``down``/``up``/``repeat`` edges must be
-    properly paired and no input may remain held at segment end. This is a
+    Steps sharing the same non-empty ``timing_group_id`` form one recording
+    segment; non-recording rows are runtime segment boundaries. Within a
+    segment, key/mouse ``down``/``up``/``repeat`` edges must be properly paired
+    and no input may remain held at segment end. This is a
     whole-list pass because pairing spans rows that per-step validation cannot see.
 
     ``start_step`` (1-based, from ``initial_start_step``) rejects a "从此步运行"
@@ -1299,23 +1313,37 @@ def validate_recording_segments(
     Returns one actionable error per problem row, with the 1-based step number.
     """
     errors: list[str] = []
-    segments: dict[str, list[tuple[int, Mapping[str, Any]]]] = {}
-    order: list[str] = []
+    # FR-20261201-002: 录制段按连续可执行原始行划分，非录制/空 sid/新 sid 都是
+    # 段边界；禁用步骤由 scheduler.task_active_in_loop 在运行期跳过，不触发
+    # before_dispatch，故先跳过且不 flush，保持既有禁用豁免。
+    segments: list[list[tuple[int, Mapping[str, Any]]]] = []
+    current_sid = ""
+    current_rows: list[tuple[int, Mapping[str, Any]]] = []
+
+    def flush_segment() -> None:
+        nonlocal current_rows, current_sid
+        if current_rows:
+            segments.append(current_rows)
+        current_rows = []
+        current_sid = ""
+
     for index, task in enumerate(tasks):
         if not isinstance(task, Mapping) or task_is_disabled(task):  # pyright: ignore[reportUnnecessaryIsInstance]
             continue
         if str(task.get("fidelity", "")) != "raw":
+            flush_segment()
             continue
         sid = str(task.get("timing_group_id", "") or "")
         if not sid:
+            flush_segment()
             continue
-        if sid not in segments:
-            segments[sid] = []
-            order.append(sid)
-        segments[sid].append((index + 1, task))
+        if sid != current_sid:
+            flush_segment()
+            current_sid = sid
+        current_rows.append((index + 1, task))
+    flush_segment()
 
-    for sid in order:
-        rows = segments[sid]
+    for rows in segments:
         first_no, last_no = rows[0][0], rows[-1][0]
         if start_step > first_no and start_step <= last_no:
             errors.append(

@@ -15,11 +15,9 @@ from typing import TYPE_CHECKING
 from PySide6.QtCore import QItemSelectionModel, Qt
 from PySide6.QtGui import QColor, QCursor, QIcon, QPixmap
 from PySide6.QtWidgets import (
-    QLabel,
     QMenu,
     QStyle,
     QToolTip,
-    QWidgetAction,
 )
 
 from ...log_policy import LOG_PARAMETERS
@@ -270,10 +268,16 @@ class WorkflowContextMixin:
             paste_after_row = None
         else:
             clicked_row = task_list.row(item)
-            widget = self.host.ensure_task_item_widget(item)
-            if widget is not None:
-                local_pos = widget.mapFrom(task_list.viewport(), pos)
-                clicked_group_id = widget.group_id_at_position(local_pos)
+            # 右键构建菜单只读取显示状态，绝不 activate 目标行：activate 会
+            # 物化整行并 setCurrentItem()，从而清掉右键前已有的多选。
+            group_getter = getattr(
+                task_list, "group_id_at_viewport_position", None
+            )
+            clicked_group_id = (
+                str(group_getter(pos) or "")
+                if callable(group_getter)
+                else ""
+            )
             if clicked_group_id:
                 rows = [
                     row
@@ -307,13 +311,11 @@ class WorkflowContextMixin:
                 if len(rows) > 1
                 else f"第 {rows[0] + 1} 步"
             )
-            header_label = QLabel(header_text)
-            header_label.setObjectName("contextMenuHeader")
-            header_label.setAlignment(Qt.AlignLeft)
-            header_action = QWidgetAction(task_list)
-            header_action.setDefaultWidget(header_label)
+            # 用禁用的普通 QAction 承载标题：保留菜单首项文本与不可交互语义，
+            # 避免 QWidgetAction/QLabel 在未进入 exec 的构建路径上暴露
+            # Qt/PySide 的析构访问冲突。
+            header_action = menu.addAction(header_text)
             header_action.setEnabled(False)
-            menu.addAction(header_action)
         locked = is_runtime_editing_locked(self.host)
 
         self._build_edit_actions(menu, rows, locked, clicked_group_id)
@@ -348,7 +350,12 @@ class WorkflowContextMixin:
 
             def open_settings():
                 row_item = task_list.item(rows[0])
-                widget = self.host.ensure_task_item_widget(row_item)
+                activate = getattr(task_list, "activate_row", None)
+                widget = (
+                    activate(row_item)
+                    if callable(activate)
+                    else self.host.ensure_task_item_widget(row_item)
+                )
                 if widget is not None:
                     widget.open_custom_config()
 
@@ -571,7 +578,13 @@ class WorkflowContextMixin:
             QToolTip.showText(QCursor.pos(), "请先选中一个步骤", self.host)
             return False
         item = self.host.task_list.item(row)
-        widget = self.host.ensure_task_item_widget(item)
+        task_list = self.host.task_list
+        activate = getattr(task_list, "activate_row", None)
+        widget = (
+            activate(item)
+            if callable(activate)
+            else self.host.ensure_task_item_widget(item)
+        )
         if not widget or not hasattr(widget, "set_breakpoint"):
             return False
         self.host.push_undo_state()

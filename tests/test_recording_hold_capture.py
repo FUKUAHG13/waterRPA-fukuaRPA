@@ -342,5 +342,14 @@ class RawReplayCaptureTests(unittest.TestCase):
         )
 
 
+    def test_middle_button_marks_unsupported(self):
+        """原样录制中键必须标记为不支持输入，禁止生成可回放步骤。"""
+        thread = self._raw_handler(start=0.0)
+        with mock.patch.object(input_tools.time, "monotonic", return_value=0.1):
+            _mouse_event(thread, 0x0207, 50, 60)  # WM_MBUTTONDOWN
+        with mock.patch.object(input_tools.time, "monotonic", return_value=0.2):
+            _mouse_event(thread, 0x0208, 50, 60)  # WM_MBUTTONUP
+        self.assertTrue(thread.raw_unsupported)
+
 if __name__ == "__main__":
     unittest.main()

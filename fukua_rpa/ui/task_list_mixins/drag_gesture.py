@@ -224,10 +224,9 @@ class DragGestureMixin:
         source = self._drag_source_row
         if source is not None and 0 <= source < self.count():
             item = self.item(source)
+            # 拖拽起步不再物化源行；否则拖动时只有一个完整 TaskRow、其余行
+            # 退化成裸文本，整张列表版式不一致。已经物化的行保留原生样式。
             widget = self.itemWidget(item)
-            if widget is None and active:
-                restore = getattr(self.window(), "ensure_task_item_widget", None)
-                widget = restore(item) if callable(restore) else None
             if widget is not None:
                 widget.setProperty("dragSource", bool(active))
                 widget.style().unpolish(widget)
@@ -385,8 +384,9 @@ class DragGestureMixin:
         self._drag_source_row = source_row
         self._set_drag_source_visual(True)
         # Virtual widgets stay frozen during drag to keep pointer movement
-        # cheap. Lightweight item summaries preserve off-screen context while
-        # auto-scrolling without constructing hundreds of row editors.
+        # cheap. The lightweight delegate keeps drawing normal compact rows
+        # while auto-scrolling; no row text is rewritten and no editors are
+        # constructed.
         self.show_drag_placeholders()
         self._drag_last_update_ns = 0
         with contextlib.suppress(AttributeError):

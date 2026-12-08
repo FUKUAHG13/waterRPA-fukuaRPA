@@ -8,6 +8,7 @@ Covers:
 
 from __future__ import annotations
 
+import json
 import os
 import shutil
 import tempfile
@@ -900,6 +901,72 @@ class TestDrainRunRecordsDueAt(unittest.TestCase):
             "ask-run_now 路径的历史 due_at_utc 不应为 None（FR-20260928-002）",
         )
         self.assertEqual(run_hist[0].due_at_utc, missed_due)
+
+
+class PersistenceBlockedGuardTests(unittest.TestCase):
+    """REVIEW-20261202-003 FR-RISK-20261202-008: 服务层八个修改入口守卫。"""
+
+    def setUp(self):
+        self._tmp_dir = tempfile.mkdtemp()
+        task = _single_task(
+            datetime(2030, 1, 1, 9, 0),
+            schedule_id="future-1",
+            name="future-task",
+        )
+        with open(
+            os.path.join(self._tmp_dir, "scheduled_tasks.json"),
+            "w",
+            encoding="utf-8",
+        ) as handle:
+            json.dump(
+                {"schema_version": 999, "tasks": [task.to_dict()]},
+                handle,
+                ensure_ascii=False,
+            )
+        execution = MagicMock()
+        execution.scheduled_health.return_value = (True, True, True)
+        self._service = ScheduledTaskService(
+            MagicMock(), execution, self._tmp_dir
+        )
+
+    def tearDown(self):
+        shutil.rmtree(self._tmp_dir, ignore_errors=True)
+
+    def test_persistence_blocked_guards_all_task_mutations(self):
+        from fukua_rpa.scheduled_task_service import (
+            ScheduledTaskPersistenceBlockedError,
+        )
+
+        service = self._service
+        self.assertTrue(service.persistence_blocked)
+        task = _single_task(datetime(2030, 1, 1, 9, 0))
+        mutations = [
+            ("add_task", lambda: service.add_task(task)),
+            ("update_task", lambda: service.update_task(task)),
+            ("remove_task", lambda: service.remove_task("future-1")),
+            ("set_enabled", lambda: service.set_enabled("future-1", False)),
+            (
+                "set_enabled_many",
+                lambda: service.set_enabled_many(["future-1"], False),
+            ),
+            ("remove_many", lambda: service.remove_many(["future-1"])),
+            ("duplicate_task", lambda: service.duplicate_task("future-1")),
+            (
+                "import_tasks",
+                lambda: service.import_tasks([task.to_dict()]),
+            ),
+        ]
+        for name, call in mutations:
+            with (
+                self.subTest(mutation=name),
+                self.assertRaises(ScheduledTaskPersistenceBlockedError),
+            ):
+                call()
+        # 空批量调用保持空操作（守卫位于早退之后）。
+        service.set_enabled_many([], False)
+        service.remove_many([])
+        # 运行历史写独立文件，只读保护下仍可用。
+        service.clear_history()
 
 
 if __name__ == "__main__":

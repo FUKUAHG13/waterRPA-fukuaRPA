@@ -115,5 +115,74 @@ class SummarySplitTests(unittest.TestCase):
         )
 
 
+class ValueNoteSplitTests(unittest.TestCase):
+    """REVIEW-20261205-002：真实行与预览共用的唯一分栏数学。
+
+    100%（cap 关闭）与 150%（cap 开启）必须与旧公式逐位相等；窄窗仍守 180 下限。
+    """
+
+    @classmethod
+    def setUpClass(cls):
+        cls.app = QApplication.instance() or QApplication([])
+
+    def test_hundred_percent_matches_legacy_formula(self):
+        # 100%：note 最小宽 72 不触发上限，pinned = max(180, int(1064*0.42)) = 446
+        value, note = m.value_note_split(
+            1064, 649, show_note=True, note_min_width=72, apply_cap=False
+        )
+        self.assertEqual(value, 446)
+        self.assertEqual(note, 649 - 446)
+
+    def test_hundred_percent_narrow_keeps_180_floor(self):
+        value, _note = m.value_note_split(
+            300, 200, show_note=True, note_min_width=72, apply_cap=False
+        )
+        self.assertEqual(value, 180)
+
+    def test_hundred_fifty_percent_matches_real_available_width(self):
+        # 150%：真实行 _available_value_width()=290，region = 290 + 108 = 398
+        value, note = m.value_note_split(
+            1104, 398, show_note=True, note_min_width=108, apply_cap=True
+        )
+        self.assertEqual(value, 290)
+        self.assertEqual(note, 398 - 290)
+
+    def test_cap_only_binds_when_note_min_is_scaled(self):
+        capped, _ = m.value_note_split(
+            1104, 398, show_note=True, note_min_width=108, apply_cap=True
+        )
+        uncapped, _ = m.value_note_split(
+            1104, 398, show_note=True, note_min_width=108, apply_cap=False
+        )
+        self.assertEqual(capped, 290)
+        self.assertEqual(uncapped, 463)
+
+    def test_hidden_note_uses_full_region(self):
+        value, note = m.value_note_split(
+            1064, 649, show_note=False, note_min_width=72, apply_cap=False
+        )
+        self.assertEqual((value, note), (649, 0))
+
+    def test_rect_adapter_matches_core_function(self):
+        from PySide6.QtCore import QRect
+
+        metrics = m.scaled_metrics(1.5)
+        body = QRect(0, 0, 1104, 85)
+        value_rect = QRect(265, 0, 404, 85)
+        adapter_value, adapter_note = m.note_value_split(
+            body, value_rect, show_note=True, row_metrics=metrics,
+            reserved_width=0,
+        )
+        core_value, _core_note = m.value_note_split(
+            1104,
+            value_rect.width() - metrics.controls_spacing,
+            show_note=True,
+            note_min_width=metrics.note_min_width,
+            apply_cap=metrics.note_min_width > m.NOTE_MIN_WIDTH,
+        )
+        self.assertEqual(adapter_value.width(), core_value)
+        self.assertEqual(adapter_note.left(), adapter_value.right() + metrics.controls_spacing)
+
+
 if __name__ == "__main__":
     unittest.main()

@@ -652,6 +652,13 @@ class LoopSchedulerMixin:
         made_progress = False
         index = start_index
         while index < len(tasks):
+            # INVARIANT: any non-sequential entry is a control-flow boundary.
+            # Close before skip/debug checks so even a disabled or out-of-range
+            # branch target releases held raw-playback inputs.
+            if entry_reason != ENTRY_SEQUENTIAL:
+                timing = getattr(self, "_recording_timing", None)
+                if timing is not None:
+                    timing.close_segment_if_active(self, reason="跳转边界")
             if self.check_stop_flag():
                 if callback_msg:
                     callback_msg("任务已停止")
@@ -789,12 +796,21 @@ class LoopSchedulerMixin:
         if run_id is None:
             return
         loop_count = max(0, int(self.loop_start_round) - 1)
+        previous_loop_count: int | None = None
 
         run_outcome = "finished"
         run_error = ""
         try:
             while True:
                 loop_count += 1
+                if (
+                    previous_loop_count is not None
+                    and loop_count != previous_loop_count
+                ):
+                    timing = getattr(self, "_recording_timing", None)
+                    if timing is not None:
+                        timing.close_segment_if_active(self, reason="循环换轮边界")
+                previous_loop_count = loop_count
                 plan = self._run_loop_iteration(
                     tasks,
                     loop_count,

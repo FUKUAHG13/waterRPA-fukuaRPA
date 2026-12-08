@@ -57,6 +57,17 @@ class TrajectorySettingsDialogTests(unittest.TestCase):
         self.assertNotIn("999", dialog.data.get("trajectory", ""))
         self.assertEqual(dialog.data["trajectory"], RAW)
 
+    def test_deep_nested_trajectory_opens_empty_draft_and_preserves_original(self):
+        # FR-20261201-003：损坏/恶意的深层嵌套轨迹不得让设置对话框抛出。
+        deep = "[" * 100_000
+        dialog, data = self._dialog(deep)
+        controller = dialog.trajectory_controller
+        self.assertEqual(controller.points, [])
+        self.assertEqual(len(controller.rows), 0)
+        self.assertEqual(controller.original_raw, deep)
+        dialog.reject()
+        self.assertEqual(data["trajectory"], deep)
+
     def test_validation_failure_refuses_accept_and_keeps_original(self):
         dialog, data = self._dialog()
         rows = dialog.trajectory_controller.rows

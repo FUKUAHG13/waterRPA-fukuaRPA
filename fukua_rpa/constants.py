@@ -1,7 +1,7 @@
 """Product identity, compatibility baseline, and defensive resource limits."""
 
 PRODUCT_NAME = "fukuaRPA"
-APP_VERSION = "v1.1.21"
+APP_VERSION = "v1.1.50"
 BUILD_NAME = f"{PRODUCT_NAME}_{APP_VERSION}"
 ONEFILE_BUILD_NAME = f"{BUILD_NAME}_single"
 PROJECT_REPOSITORY_URL = "https://github.com/FUKUAHG13/waterRPA-fukuaRPA"

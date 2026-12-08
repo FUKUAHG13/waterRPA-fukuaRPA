@@ -1,10 +1,7 @@
 # pyright: reportAttributeAccessIssue=false, reportArgumentType=false, reportOperatorIssue=false, reportIndexIssue=false, reportCallIssue=false
 """Qt control assembly for an editable workflow step row."""
 
-import os
-
 from PySide6.QtCore import QSize, Qt
-from PySide6.QtGui import QIcon
 from PySide6.QtWidgets import (
     QFrame,
     QHBoxLayout,
@@ -12,14 +9,13 @@ from PySide6.QtWidgets import (
     QLineEdit,
     QPushButton,
     QSizePolicy,
-    QStyle,
     QVBoxLayout,
     QWidget,
 )
 
 from ..commands import command_names
-from ..paths import get_resource_path
 from .components import HistoryComboBox, HistoryLineEdit
+from .task_row_icons import settings_icon, trash_icon
 from .task_row_metrics import (
     ACTION_BUTTON_WIDTH,
     CONTROLS_MARGIN_BOTTOM,
@@ -268,12 +264,8 @@ def build_task_row_view(row, delete_callback):
     self.layout.addWidget(self.timeline_edit_btn)
 
     self.cfg_btn = QPushButton("")
-    settings_icon = QIcon(
-        get_resource_path(os.path.join("assets", "step_settings.svg"))
-    )
-    if settings_icon.isNull():
-        settings_icon = self.style().standardIcon(QStyle.SP_FileDialogDetailedView)
-    self.cfg_btn.setIcon(settings_icon)
+    # FR-LAYOUT-20261204-002：与轻量预览委托共用同一齿轮图标来源。
+    self.cfg_btn.setIcon(settings_icon(self.style()))
     # UI-CONVENTION: allow fixed-geometry reason=基线图标按钮命中区 30px
     self.cfg_btn.setFixedWidth(ACTION_BUTTON_WIDTH)
     self.cfg_btn.setProperty("iconOnly", True)
@@ -285,7 +277,7 @@ def build_task_row_view(row, delete_callback):
     self.layout.addWidget(self.cfg_btn)
 
     self.del_btn = RefreshableHoverButton("")
-    self.del_btn.setIcon(self.style().standardIcon(QStyle.SP_TrashIcon))
+    self.del_btn.setIcon(trash_icon(self.style()))
     # UI-CONVENTION: allow fixed-geometry reason=基线图标按钮命中区 30px
     self.del_btn.setFixedWidth(ACTION_BUTTON_WIDTH)
     self.del_btn.setProperty("iconOnly", True)

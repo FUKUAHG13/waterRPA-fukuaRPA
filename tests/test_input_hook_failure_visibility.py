@@ -103,18 +103,23 @@ class CoordinatePickRightButtonCancelTests(unittest.TestCase):
 
     def test_right_button_down_and_up_are_both_swallowed(self):
         thread = self._thread()
+        # FR-20261201-001：使用真实 cancel()/stop_event 路径，不能 mock cancel 后
+        # 断言成功，否则会掩盖 stop_event 早退先于吞抬起判定的顺序错误。
         with mock.patch.object(
             input_tools.win32_hook_backend, "call_next", return_value=0
         ) as call_next, mock.patch.object(
             input_tools, "physical_to_input_coordinates", side_effect=lambda x, y: (x, y)
-        ), mock.patch.object(thread, "cancel") as cancel:
+        ):
             down = thread.mouse_handler(0, 0x0204, self._msll_lparam(10, 20))
             up = thread.mouse_handler(0, 0x0205, self._msll_lparam(10, 20))
+            second_up = thread.mouse_handler(0, 0x0205, self._msll_lparam(10, 20))
 
         self.assertEqual(down, 1)
         self.assertEqual(up, 1)
-        cancel.assert_called_once()
-        call_next.assert_not_called()
+        self.assertTrue(thread.stop_event.is_set())
+        # 标志命中一次后清零；第二次抬起是未配对抬起，必须透传。
+        self.assertEqual(second_up, 0)
+        call_next.assert_called_once()
 
     def test_unpaired_right_button_up_is_passed_through(self):
         # 反向：没有先按下过的 WM_RBUTTONUP 不得被本线程吞掉。

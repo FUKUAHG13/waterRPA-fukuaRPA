@@ -1318,8 +1318,27 @@ class WorkflowMetadataUiTests(QtCallbackGuardMixin, unittest.TestCase):
             window.show()
             self.app.processEvents()
             item = window.task_list.item(0)
+            # 全量分片下虚拟化定时器可能在 processEvents 期间回收未激活行，
+            # 使分组头 C++ 对象失效；先标记活动行，保证本用例观察真实控件。
+            window.task_list.mark_row_active(item)
             row = window.ensure_task_item_widget(item)
-            header_center = row.group_header_frames[0].geometry().center()
+            # REVIEW-20261205-001 / DEFECT-20261205-005：首帧 setItemWidget 后
+            # 外层布局尚未跑完，直接读分组头 geometry 会得到 0 宽并把右键落到
+            # 非分组头位置，菜单退化为单步“删除”。这里先等事件循环并按最终行宽
+            # 激活外层布局，断言帧宽为正后再取中心，保留真实分组右键覆盖。
+            self.app.processEvents()
+            row.resize(window.task_list.viewport().width(), row.height())
+            outer_layout = getattr(row, "outer_layout", None)
+            if callable(getattr(outer_layout, "activate", None)):
+                outer_layout.activate()
+            layout = getattr(row, "layout", None)
+            if callable(getattr(layout, "activate", None)):
+                layout.activate()
+            self.app.processEvents()
+            header = row.group_header_frames[0]
+            self.assertGreater(header.width(), 0)
+            self.assertGreater(header.height(), 0)
+            header_center = header.geometry().center()
             viewport_pos = row.mapTo(window.task_list.viewport(), header_center)
             menu = window.workflow_editor.build_task_context_menu(viewport_pos)
 

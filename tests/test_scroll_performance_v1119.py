@@ -143,18 +143,21 @@ class ScrollSliderDragTests(QtCallbackGuardMixin, unittest.TestCase):
         timer.start(20)
         loop.exec()
         timer.stop()
-        self._assert_viewport_editable(tl)
+        self._assert_viewport_readable(tl)
 
     def _viewport_missing(self, tl):
         vh = max(0, tl.viewport().height())
+        delegate = tl.itemDelegate()
         return [
             row for row, top, bottom in tl._visible_row_geometry()
-            if bottom > 0 and top < vh and tl.itemWidget(tl.item(row)) is None
+            if bottom > 0 and top < vh
+            and tl.itemWidget(tl.item(row)) is None
+            and not delegate.should_preview(tl.indexFromItem(tl.item(row)))
         ]
 
-    def _assert_viewport_editable(self, tl):
+    def _assert_viewport_readable(self, tl):
         missing = self._viewport_missing(tl)
-        self.assertEqual(missing, [], f"视口内未物化行：{missing}")
+        self.assertEqual(missing, [], f"视口内无可绘制行：{missing}")
 
     def test_fast_roundtrip_keeps_steps_intact(self):
         window, tl = self._build(380)
@@ -191,7 +194,11 @@ class ScrollSliderDragTests(QtCallbackGuardMixin, unittest.TestCase):
         for row in range(140, 144):
             item = tl.item(row)
             self.assertFalse(item.isHidden())
-            self.assertIsNotNone(tl.itemWidget(item), f"组外第 {row} 行未物化")
+            self.assertTrue(
+                tl.itemWidget(item) is not None
+                or tl.itemDelegate().should_preview(tl.indexFromItem(item)),
+                f"组外第 {row} 行既未物化也不可预览",
+            )
 
     def test_threshold_80_81_boundary(self):
         for n in (80, 81):
@@ -201,7 +208,13 @@ class ScrollSliderDragTests(QtCallbackGuardMixin, unittest.TestCase):
                 self.assertEqual(tl.virtualization_active(), n > 80)
                 tl.schedule_virtual_refresh(immediate=True)
                 self.app.processEvents()
-                self.assertGreater(tl.materialized_row_count(), 0)
+                # v1.1.34：边界前后都不一次挂满编辑控件，轻量行由委托绘制。
+                self.assertEqual(tl.materialized_row_count(), 0)
+                for row in range(n):
+                    item = tl.item(row)
+                    self.assertTrue(
+                        tl.itemDelegate().should_preview(tl.indexFromItem(item))
+                    )
 
 
 class StepRowPreviewTests(QtCallbackGuardMixin, unittest.TestCase):

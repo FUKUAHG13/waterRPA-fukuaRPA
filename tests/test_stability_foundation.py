@@ -109,6 +109,35 @@ class ConfigurationFoundationTests(unittest.TestCase):
         with self.assertRaises(UnsupportedProfileVersion):
             migrate_profile_config(profile)
 
+    def test_external_profile_schema_version_shapes_are_rejected(self):
+        """REVIEW-20261202-003: 非整数版本形状不得被 int() 静默迁移。"""
+        for raw_version in (4.5, 4.0, True, False, "4", PROFILE_SCHEMA_VERSION + 1, -1, None):
+            with self.subTest(raw_version=raw_version):
+                profile = default_profile_config()
+                profile["_schema_version"] = raw_version
+                with self.assertRaises(UnsupportedProfileVersion):
+                    migrate_profile_config(profile)
+
+        # 必须保留：缺字段按 0 迁移、整数 0～4 迁移、未知字段保留。
+        missing = default_profile_config()
+        missing.pop("_schema_version")
+        missing["future_profile_field"] = {"kept": True}
+        migrated_missing = migrate_profile_config(missing)
+        self.assertEqual(
+            migrated_missing.value["_schema_version"], PROFILE_SCHEMA_VERSION
+        )
+        self.assertEqual(
+            migrated_missing.value["future_profile_field"], {"kept": True}
+        )
+        for version in range(0, PROFILE_SCHEMA_VERSION + 1):
+            with self.subTest(accepted_version=version):
+                profile = default_profile_config()
+                profile["_schema_version"] = version
+                migrated = migrate_profile_config(profile)
+                self.assertEqual(
+                    migrated.value["_schema_version"], PROFILE_SCHEMA_VERSION
+                )
+
     def test_compatibility_floor_can_reject_an_expired_major_schema(self):
         profile = default_profile_config()
         profile["_schema_version"] = 0

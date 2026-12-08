@@ -182,7 +182,9 @@ class _CenterCheckboxDelegate(QStyledItemDelegate):
         # 「允许改写」——恰恰是最需要拒绝的时候放行。拒绝必须留痕，不得静默。
         view = option.widget
         window = view.window() if view is not None else None
-        deny = getattr(window, "_deny_while_locked", None)
+        deny = getattr(window, "_deny_mutation", None)
+        if deny is None:
+            deny = getattr(window, "_deny_while_locked", None)
         if deny is None:
             logger.warning(
                 "计划列表启用列：无法解析所属窗口（widget=%r），已拒绝本次勾选",
@@ -233,6 +235,7 @@ class ScheduledTasksWindow(
         self._eta_timer.timeout.connect(self._tick_live_fields)
 
         self._build_ui()
+        self._apply_persistence_state()
         self._restore_column_widths()
         self._update_summary()
 
@@ -248,6 +251,17 @@ class ScheduledTasksWindow(
         root = QVBoxLayout(self)
         root.setContentsMargins(10, 10, 10, 10)
         root.setSpacing(8)
+
+        self._read_only_banner = QLabel(
+            "检测到计划任务文件由更高版本或不受支持的格式写入。"
+            "当前版本已拒绝加载并处于只读保护，修改不会保存。"
+            "请升级 fukuaRPA 或处理该文件后重启。",
+            self,
+        )
+        self._read_only_banner.setObjectName("scheduledTasksReadOnlyBanner")
+        self._read_only_banner.setWordWrap(True)
+        self._read_only_banner.setVisible(False)
+        root.addWidget(self._read_only_banner)
 
         root.addWidget(self._build_toolbar())
         root.addWidget(self._build_summary_panel())
@@ -402,12 +416,12 @@ class ScheduledTasksWindow(
     # Toolbar actions
     # ------------------------------------------------------------------
     def _on_new(self) -> None:
-        if self._deny_while_locked():
+        if self._deny_mutation():
             return
         self._open_editor(None)
 
     def _on_toggle_selected(self) -> None:
-        if self._deny_while_locked():
+        if self._deny_mutation():
             return
         ids = self._selected_schedule_ids()
         if not ids:
@@ -458,7 +472,7 @@ class ScheduledTasksWindow(
     # Editor
     # ------------------------------------------------------------------
     def _open_editor(self, schedule_id: str | None) -> None:
-        if self._deny_while_locked():
+        if self._deny_mutation():
             return
         # Close existing editor to maintain single-instance behavior
         existing = getattr(self, "_editor", None)
@@ -508,6 +522,26 @@ class ScheduledTasksWindow(
             "方案正在运行中，不能修改计划任务。请先停止当前运行。",
         )
         return True
+
+    def _apply_persistence_state(self) -> None:
+        """按计划任务文件的只读保护状态更新常驻提示与修改入口。"""
+        blocked = bool(self._service.persistence_blocked)
+        self._read_only_banner.setVisible(blocked)
+        for button in (self._btn_new, self._btn_toggle, self._btn_import):
+            button.setEnabled(not blocked)
+
+    def _deny_mutation(self) -> bool:
+        """统一修改守卫：运行中编辑锁 + 任务文件只读保护。"""
+        if self._deny_while_locked():
+            return True
+        if self._service.persistence_blocked:
+            QMessageBox.information(
+                self,
+                "只读保护",
+                "计划任务文件由更高版本或不受支持的格式写入，当前版本不能修改计划任务。",
+            )
+            return True
+        return False
 
     # ------------------------------------------------------------------
     # Table cell handlers

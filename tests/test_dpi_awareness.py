@@ -10,15 +10,19 @@ import xml.etree.ElementTree as ET
 from pathlib import Path
 from unittest import mock
 
-os.environ.setdefault("QT_QPA_PLATFORM", "offscreen")
+if os.environ.get("FUKUA_TEST_NATIVE") != "1":
+    os.environ.setdefault("QT_QPA_PLATFORM", "offscreen")
 
+from PySide6.QtCore import QCoreApplication, QEvent
 from PySide6.QtWidgets import (
     QApplication,
     QDialog,
+    QFrame,
     QLabel,
     QPushButton,
     QVBoxLayout,
 )
+from shiboken6 import isValid
 
 from fukua_rpa import coordinates, dpi_awareness
 from fukua_rpa.ui import input_tools, theme
@@ -91,6 +95,47 @@ class TestDpiBootstrap(unittest.TestCase):
         self.assertIn("apply_widget_geometry_scale(children, ui_scale, density)", source)
         self.assertNotIn("devicePixelRatio() *", source)
         self.assertTrue(callable(theme.install_per_screen_font_refresh))
+
+    def test_visual_density_refresh_skips_top_level_deleted_during_callback(self):
+        application = QApplication.instance() or QApplication([])
+        manager = theme.install_per_screen_font_refresh(application)
+        for entry in ("refresh_all", "refresh_screen"):
+            with self.subTest(entry=entry):
+                first, transient, last = QDialog(), QFrame(), QDialog()
+                windows = (first, transient, last)
+
+                def close_transient(_density, window=transient):
+                    window.deleteLater()
+                    QCoreApplication.sendPostedEvents(
+                        window, QEvent.Type.DeferredDelete
+                    )
+
+                try:
+                    for window in windows:
+                        window.show()
+                    first.on_per_screen_visual_density_changed = mock.Mock(
+                        side_effect=close_transient
+                    )
+                    last.on_per_screen_visual_density_changed = mock.Mock()
+                    # Fix iteration order while keeping the real widgets and refreshes.
+                    with mock.patch.object(
+                        application, "topLevelWidgets", return_value=windows
+                    ):
+                        if entry == "refresh_all":
+                            manager.refresh_all()
+                        else:
+                            manager.refresh_screen(first.windowHandle().screen())
+                    first.on_per_screen_visual_density_changed.assert_called_once()
+                    self.assertFalse(isValid(transient))
+                    last.on_per_screen_visual_density_changed.assert_called_once()
+                finally:
+                    for window in windows:
+                        if isValid(window):
+                            window.close()
+                            window.deleteLater()
+                            QCoreApplication.sendPostedEvents(
+                                window, QEvent.Type.DeferredDelete
+                            )
 
     def test_visual_density_is_relative_to_launch_screen_and_bounded(self):
         self.assertAlmostEqual(theme.visual_density_ratio(96, 144), 2 / 3)

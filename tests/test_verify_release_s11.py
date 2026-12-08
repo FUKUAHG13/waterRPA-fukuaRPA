@@ -9,9 +9,15 @@ the strict type check.
 
 from __future__ import annotations
 
+import hashlib
+import json
+import os
+import shutil
 import subprocess
+import sys
+import tempfile
 import unittest
-from pathlib import PurePosixPath
+from pathlib import Path, PurePosixPath
 from unittest import mock
 
 import scripts.verify_release as vr
@@ -226,6 +232,273 @@ class VerifySourceFormalGateTests(unittest.TestCase):
             vr.main()
         mock_source.assert_called_once()
         mock_dist.assert_called_once()
+
+
+class QtUnittestShardTests(unittest.TestCase):
+    def setUp(self):
+        temporary = tempfile.TemporaryDirectory()
+        self.addCleanup(temporary.cleanup)
+        self.directory = Path(temporary.name)
+        self.root = self.directory / "matching"
+        self.other_root = self.directory / "foreign"
+        self.manifest = self.directory / "manifest.json"
+        self.series = self.directory / "series.json"
+        self._make_checkout(self.root)
+        self._make_checkout(self.other_root)
+        self._git("init", "-q")
+        self._git("config", "core.autocrlf", "false")
+        self._git("add", "--", "fukua_rpa", "scripts", "tests")
+        self._commit_fixture()
+
+    def _git(self, *arguments: str, input_bytes=None) -> bytes:
+        return subprocess.run(
+            ["git", *arguments], cwd=self.root, input=input_bytes, capture_output=True, check=True, timeout=20
+        ).stdout
+
+    def _commit_fixture(self):
+        self._git("-c", "user.name=Fixture", "-c", "user.email=fixture@example.invalid",
+                  "commit", "--allow-empty", "-qm", "test fixture")
+        entries = []
+        paths = self._git("ls-files", "-z").decode("utf-8").strip("\0").split("\0")
+        for name in sorted(paths):
+            data = (self.root / name).read_bytes()
+            entries.append({"path": name, "size": len(data), "sha256": hashlib.sha256(data).hexdigest()})
+        raw = json.dumps(entries, ensure_ascii=False, sort_keys=True, separators=(",", ":")).encode("utf-8")
+        record = {"manifest": entries, "raw_manifest_sha256": hashlib.sha256(raw).hexdigest()}
+        self.manifest.write_text(json.dumps(record), encoding="utf-8")
+
+    def _make_checkout(self, root: Path) -> None:
+        (root / "scripts").mkdir(parents=True)
+        launcher = root / "scripts" / "run_unittest_qt.py"
+        shutil.copyfile(Path(vr.QT_UNITTEST_BOOTSTRAP), launcher)
+        checker = Path(vr.QT_UNITTEST_BOOTSTRAP).with_name("check_review_workflow.py")
+        shutil.copyfile(checker, launcher.with_name(checker.name))
+        for package in ("tests", "fukua_rpa"):
+            (root / package).mkdir()
+            (root / package / "__init__.py").touch()
+        (root / "tests" / "test_sample.py").write_text(
+            'print("DISCOVERY_MARKER")\n'
+            "import json\n"
+            "import os\n"
+            "import tempfile\n"
+            "import unittest\n"
+            "from pathlib import Path\n"
+            "from PySide6.QtWidgets import QApplication\n"
+            "class Sample(unittest.TestCase):\n"
+            "    def test_alpha(self):\n"
+            "        self.assertIsNotNone(QApplication.instance())\n"
+            "        self.report_temp()\n"
+            "    def test_beta(self):\n"
+            "        self.assertIsNotNone(QApplication.instance())\n"
+            "        self.report_temp()\n"
+            "    def report_temp(self):\n"
+            "        with tempfile.TemporaryDirectory() as made:\n"
+            '            print("TEMP_ACTUAL " + json.dumps([tempfile.gettempdir(), str(Path(made).parent),\n'
+            '                                               *[os.environ[k] for k in ("TEMP", "TMP", "TMPDIR")]]))\n',
+            encoding="utf-8",
+        )
+
+    def _run(self, *arguments: str, cwd=None, root=None, pythonpath="", temp=None, tmp=None):
+        launcher = (self.root if root is None else root) / "scripts" / "run_unittest_qt.py"
+        if arguments[:1] in (("--shard",), ("--preflight-shards",)):
+            arguments = (*arguments, "--manifest", str(self.manifest), "--series", str(self.series))
+        temp = str(self.directory if temp is None else temp)
+        env = {
+            **os.environ,
+            "PYTHONPATH": pythonpath,
+            "PYTHONDONTWRITEBYTECODE": "1",
+            "QT_QPA_PLATFORM": "offscreen",
+            "TEMP": temp, "TMP": str(tmp) if tmp is not None else temp, "TMPDIR": temp,
+        }
+        return subprocess.run(
+            [sys.executable, "-B", str(launcher), *arguments],
+            cwd=self.root if cwd is None else cwd,
+            env=env,
+            capture_output=True,
+            encoding="utf-8",
+            errors="replace",
+            timeout=30,
+            check=False,
+        )
+
+    def test_private_input_preflight_fails_before_discovery_or_series_creation(self):
+        result = self._run("--preflight-shards", "2", "--require-private-inputs")
+        self.assertEqual(result.returncode, 2, result.stderr)
+        self.assertIn("私有输入缺失", result.stderr)
+        self.assertFalse(self.series.exists())
+        self.assertNotIn("DISCOVERY_MARKER", result.stdout)
+
+        result = self._run("--preflight-shards", "2")
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertTrue(self.series.is_file())
+        self.assertNotIn("DISCOVERY_MARKER", result.stdout)
+        self.assertEqual(self._run("--shard", "0", "2").returncode, 0)
+
+    def test_qt_shards_partition_real_cli_execution(self):
+        for index, executed, excluded in [(0, "test_alpha", "test_beta"), (1, "test_beta", "test_alpha")]:
+            with self.subTest(index=index):
+                run = self._run("--shard", str(index), "2")
+                self.assertEqual(run.returncode, 0, run.stderr)
+                self.assertIn(f"discovered=2 range=[{index},{index + 1}) selected=1", run.stdout)
+                self.assertIn(executed, run.stderr)
+                self.assertNotIn(excluded, run.stderr)
+                self.assertIn("Ran 1 test", run.stderr)
+
+    def test_registered_directory_overrides_conflicting_env_and_is_used_by_both_shards(self):
+        registered = self.directory / "registered"
+        inherited = self.directory / "inherited"
+        registered.mkdir()
+        inherited.mkdir()
+        args = ("--temp-dir", str(registered))
+        preflight = self._run("--preflight-shards", "2", *args, temp=inherited, tmp=registered)
+        self.assertEqual(preflight.returncode, 0, preflight.stderr)
+        self.assertNotIn("DISCOVERY_MARKER", preflight.stdout)
+        binding = json.loads(self.series.read_bytes())
+        self.assertEqual(binding["registered_temp"], str(registered.resolve()))
+        self.assertEqual(binding["tempfile"], str(registered.resolve()))
+        self.assertEqual({binding["environment"][name] for name in ("TMPDIR", "TEMP", "TMP")},
+                         {str(registered.resolve())})
+        for index in (0, 1):
+            with self.subTest(index=index):
+                run = self._run("--shard", str(index), "2", *args, temp=inherited, tmp=registered)
+                self.assertEqual(run.returncode, 0, run.stderr)
+                line = next(line for line in run.stdout.splitlines() if line.startswith("TEMP_ACTUAL "))
+                self.assertEqual(json.loads(line.removeprefix("TEMP_ACTUAL ")), [str(registered.resolve())] * 5)
+        backup = self.series.read_bytes()
+        for extra in ((), ("--temp-dir", str(inherited))):
+            with self.subTest(extra=extra):
+                run = self._run("--shard", "1", "2", *extra, temp=registered)
+                self.assertEqual(run.returncode, 2, run.stderr)
+                self.assertIn("分片系列的对象或运行条件已变化", run.stderr)
+                self.assertNotIn("DISCOVERY_MARKER", run.stdout)
+                self.assertEqual(self.series.read_bytes(), backup)
+
+    def test_invalid_registered_dir_does_not_create_series_or_discover(self):
+        for location, reason in (
+            ("relative", "须使用绝对路径"),
+            (self.root, "验证仓库外的现有目录"),
+            (self.directory / "missing-temp", "missing-temp"),
+            (self.manifest, "验证仓库外的现有目录"),
+        ):
+            with self.subTest(location=location):
+                run = self._run("--preflight-shards", "2", "--temp-dir", str(location))
+                self.assertEqual(run.returncode, 2, run.stderr)
+                self.assertIn(reason, run.stderr)
+                self.assertFalse(self.series.exists())
+                self.assertNotIn("DISCOVERY_MARKER", run.stdout)
+
+    def test_formal_discover_and_named_execution_still_collect(self):
+        for arguments, count in [
+            (("discover", "-s", "tests", "-t", ".", "-v"), 2),
+            (("tests.test_sample.Sample.test_beta",), 1),
+        ]:
+            with self.subTest(arguments=arguments):
+                run = self._run(*arguments)
+                self.assertEqual(run.returncode, 0, run.stderr)
+                self.assertIn(f"Ran {count} test", run.stderr)
+                self.assertIn("test_beta", run.stderr)
+
+    def test_wrong_cwd_is_rejected_before_discovery(self):
+        run = self._run("--shard", "0", "2", cwd=self.other_root)
+        self.assertEqual(run.returncode, 2, run.stderr)
+        self.assertIn("分片工作目录与脚本根目录不一致", run.stderr)
+        self.assertNotIn("DISCOVERY_MARKER", run.stdout)
+
+    def test_foreign_import_is_rejected_before_discovery(self):
+        pythonpath = os.pathsep.join(map(str, (self.other_root, self.root)))
+        for package in ("tests", "fukua_rpa"):
+            with self.subTest(package=package):
+                run = self._run("--shard", "0", "2", pythonpath=pythonpath)
+                self.assertEqual(run.returncode, 2, run.stderr)
+                self.assertIn(f"分片导入位置不属于脚本根目录：{package}", run.stderr)
+                self.assertNotIn("DISCOVERY_MARKER", run.stdout)
+                (self.other_root / package / "__init__.py").unlink()
+
+    def test_archive_path_is_rejected_before_discovery(self):
+        archive = self.directory / ".scratch" / "archive" / "frozen"
+        self._make_checkout(archive)
+        run = self._run("--shard", "0", "2", cwd=archive, root=archive)
+        self.assertEqual(run.returncode, 2, run.stderr)
+        self.assertIn("分片不能从冻结归档运行", run.stderr)
+        self.assertNotIn("DISCOVERY_MARKER", run.stdout)
+
+    def test_temp_inside_checkout_is_rejected_before_discovery(self):
+        run = self._run("--shard", "0", "2", temp=self.root)
+        self.assertEqual(run.returncode, 2, run.stderr)
+        self.assertIn("临时目录必须在验证仓库外", run.stderr)
+        self.assertNotIn("DISCOVERY_MARKER", run.stdout)
+
+    def test_index_extra_and_head_extra_after_unstaging_are_rejected(self):
+        extra = self.root / "private_input.py"
+        extra.touch()
+        self._git("add", "--", extra.name)
+        run = self._run("--shard", "0", "2")
+        self.assertEqual(run.returncode, 2, run.stderr)
+        self.assertIn("Git 索引路径集", run.stderr)
+        self.assertNotIn("DISCOVERY_MARKER", run.stdout)
+
+        self._git("-c", "user.name=Fixture", "-c", "user.email=fixture@example.invalid", "commit", "-qm", "extra")
+        self._git("rm", "--cached", "--", extra.name)
+        run = self._run("--shard", "0", "2")
+        self.assertEqual(run.returncode, 2, run.stderr)
+        self.assertIn("Git HEAD路径集", run.stderr)
+        self.assertNotIn("DISCOVERY_MARKER", run.stdout)
+
+    def test_single_unmerged_index_entry_is_rejected_before_discovery(self):
+        name = "tests/test_sample.py"
+        oid = self._git("rev-parse", f"HEAD:{name}").decode("ascii").strip()
+        staged = f"0 {'0' * len(oid)}\t{name}\n100644 {oid} 3\t{name}\n".encode("ascii")
+        self._git("update-index", "--index-info", input_bytes=staged)
+        self.assertIn(b" 3\t", self._git("ls-files", "-u", "--", name))
+
+        run = self._run("--shard", "0", "2")
+        self.assertEqual(run.returncode, 2, run.stderr)
+        self.assertIn("Git 索引存在未合并路径", run.stderr)
+        self.assertNotIn("DISCOVERY_MARKER", run.stdout)
+
+    def test_file_drift_or_untracked_test_is_rejected_before_discovery(self):
+        sample = self.root / "tests" / "test_sample.py"
+        original = sample.read_bytes()
+        sample.write_bytes(original + b"\n")
+        run = self._run("--shard", "0", "2")
+        self.assertEqual(run.returncode, 2, run.stderr)
+        self.assertIn("原始字节不一致", run.stderr)
+        self.assertNotIn("DISCOVERY_MARKER", run.stdout)
+
+        sample.write_bytes(original)
+        (sample.parent / "test_untracked.py").touch()
+        run = self._run("--shard", "0", "2")
+        self.assertEqual(run.returncode, 2, run.stderr)
+        self.assertIn("未绑定的 Python 文件", run.stderr)
+        self.assertNotIn("DISCOVERY_MARKER", run.stdout)
+
+    def test_same_manifest_cannot_be_combined_across_changed_git_context(self):
+        first = self._run("--shard", "0", "2")
+        self.assertEqual(first.returncode, 0, first.stderr)
+        series = self.series.read_bytes()
+        self._commit_fixture()
+        second = self._run("--shard", "1", "2")
+        self.assertEqual(second.returncode, 2, second.stderr)
+        self.assertIn("分片系列的对象或运行条件已变化", second.stderr)
+        self.assertNotIn("DISCOVERY_MARKER", second.stdout)
+        self.assertEqual(self.series.read_bytes(), series)
+
+    def test_import_error_fails_even_when_failed_module_is_outside_slice(self):
+        (self.root / "tests" / "test_zbroken.py").write_text(
+            'raise RuntimeError("BROKEN_DISCOVERY")\n', encoding="utf-8"
+        )
+        self._git("add", "--", "tests/test_zbroken.py")
+        self._commit_fixture()
+        run = self._run("--shard", "0", "2")
+        self.assertEqual(run.returncode, 1, run.stderr)
+        self.assertIn("BROKEN_DISCOVERY", run.stderr)
+        self.assertNotIn("Ran ", run.stderr)
+
+    def test_more_shards_than_cases_is_rejected(self):
+        run = self._run("--shard", "0", "3")
+        self.assertEqual(run.returncode, 1, run.stderr)
+        self.assertIn("分片数 3 超过实际发现的用例数 2", run.stderr)
+        self.assertNotIn("Ran ", run.stderr)
 
 
 if __name__ == "__main__":

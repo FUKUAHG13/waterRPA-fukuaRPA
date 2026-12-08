@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import json
 import os
 import tempfile
 import time
@@ -19,6 +20,7 @@ from PySide6.QtWidgets import QApplication, QMessageBox, QStyle, QStyleOptionVie
 
 from fukua_rpa.logging_service import SCHEDULED_RUN_LOG_SOURCE, ProcessedLogEvent
 from fukua_rpa.scheduled_task_model import (
+    SCHEDULE_SCHEMA_VERSION,
     ScheduledRunHistory,
     ScheduledTask,
     ScheduledTrigger,
@@ -242,6 +244,96 @@ class TestScheduledTaskUiRegressions(unittest.TestCase):
             self.assertIn("每天整理报表", window.windowTitle())
             self.assertIn("已执行第 1 步", window._log_text.toPlainText())
             self.assertIn("成功", window._log_text.toPlainText())
+            window.close()
+            self.app.processEvents()
+
+
+class FutureVersionReadOnlyRegressionTests(unittest.TestCase):
+    """REVIEW-20261202-003 FR-RISK-20261202-008: 未来版本文件只读保护。"""
+
+    @classmethod
+    def setUpClass(cls):
+        cls.app = QApplication.instance() or QApplication([])
+
+    def _service(self, tmp):
+        execution = MagicMock()
+        execution.scheduled_health.return_value = (True, True, True)
+        return ScheduledTaskService(MagicMock(), execution, tmp)
+
+    def test_future_version_window_is_read_only_and_does_not_lose_edits(self):
+        for version in (999, None):
+            with self.subTest(version=version), tempfile.TemporaryDirectory() as tmp:
+                self._assert_version_is_read_only(tmp, version)
+
+    def _assert_version_is_read_only(self, tmp, version):
+        tasks_path = os.path.join(tmp, "scheduled_tasks.json")
+        with open(tasks_path, "w", encoding="utf-8") as handle:
+            json.dump({"schema_version": version, "tasks": [_task().to_dict()]}, handle, ensure_ascii=False)
+        service = self._service(tmp)
+        self.assertIs(getattr(service, "persistence_blocked", None), True)
+        with open(tasks_path, "rb") as handle:
+            before = handle.read()
+
+        window = ScheduledTasksWindow(
+            service,
+            lambda: [("profile-1", "报表方案")],
+            lambda _profile: None,
+            QSettings(os.path.join(tmp, "config.ini"), QSettings.IniFormat),
+        )
+        window.show()
+        self.app.processEvents()
+        banner = getattr(window, "_read_only_banner", None)
+        self.assertIsNotNone(banner)
+        self.assertTrue(banner.isVisible())
+        self.assertEqual(window._controller.model().rowCount(), 0)
+
+        probe = _task()
+        probe.schedule_id = "probe-readonly"
+        probe.name = "probe-readonly"
+        with self.assertRaises(RuntimeError):
+            service.add_task(probe)
+        with open(tasks_path, "rb") as handle:
+            self.assertEqual(handle.read(), before)
+        self.assertEqual(window._controller.model().rowCount(), 0)
+
+        window.close()
+        self.app.processEvents()
+        restarted = self._service(tmp)
+        self.assertIs(getattr(restarted, "persistence_blocked", None), True)
+        self.assertIsNone(restarted.task_by_id("probe-readonly"))
+        with open(tasks_path, "rb") as handle:
+            self.assertEqual(handle.read(), before)
+
+    def test_normal_version_window_persists_edits_and_hides_banner(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            with open(os.path.join(tmp, "scheduled_tasks.json"), "w", encoding="utf-8") as handle:
+                json.dump({"tasks": []}, handle)
+            service = self._service(tmp)
+            self.assertFalse(service.persistence_blocked)
+            window = ScheduledTasksWindow(
+                service,
+                lambda: [("profile-1", "报表方案")],
+                lambda _profile: None,
+                QSettings(os.path.join(tmp, "config.ini"), QSettings.IniFormat),
+            )
+            window.show()
+            self.app.processEvents()
+            banner = getattr(window, "_read_only_banner", None)
+            if banner is not None:
+                self.assertFalse(banner.isVisible())
+
+            service.add_task(_task())
+            self.assertEqual(window._controller.model().rowCount(), 1)
+            with open(
+                os.path.join(tmp, "scheduled_tasks.json"), encoding="utf-8"
+            ) as handle:
+                on_disk = json.load(handle)
+            self.assertEqual(on_disk["schema_version"], SCHEDULE_SCHEMA_VERSION)
+            self.assertEqual(len(on_disk["tasks"]), 1)
+
+            restarted = self._service(tmp)
+            self.assertIsNotNone(restarted.task_by_id("schedule-1"))
+
             window.close()
             self.app.processEvents()
 

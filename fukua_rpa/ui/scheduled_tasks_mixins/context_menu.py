@@ -65,13 +65,18 @@ class ContextMenuMixin:
             "删除所选计划" if len(selected_ids) > 1 else "删除计划"
         )
 
+        if self._service.persistence_blocked:
+            for action in (act_edit, act_dup, act_enable, act_disable, act_del):
+                action.setEnabled(False)
+
         choice = menu.exec(table.viewport().mapToGlobal(position))
         if choice is None:
             return
         # DESIGN (UIC15): 运行中编辑锁 —— 复制/删除/启停会改写计划数据，锁定态下
         # 统一拦截；查看/运行/导出/复制 ID/未来预览为只读操作，不受锁约束。
+        # REVIEW-20261202-003: 任务文件只读保护与运行锁共用同一修改守卫。
         if choice in (act_edit, act_dup, act_enable, act_disable, act_del) \
-                and self._deny_while_locked():
+                and self._deny_mutation():
             return
         if choice is act_log:
             self._open_log_window(sid)

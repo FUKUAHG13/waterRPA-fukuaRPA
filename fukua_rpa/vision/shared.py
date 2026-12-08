@@ -98,9 +98,10 @@ def match_input_dimensions(
 def point_in_regions(x, y, regions) -> bool:
     """Return whether an input-space point falls inside one of the regions.
 
-    VS-20261027-02: 这是"命中点必须落在本次生效区域内"的唯一实现——原生识别返回前
-    （VisionMatchMixin.native_find_targets）和图片点击的实际落点（actions.mouse）都
-    走这里，各自再写一遍包含判断就会再次出现"某条路径忘了过滤"。空区域列表表示本次
+    VS-20261027-02: 这是"命中点必须落在本次生效区域内"的唯一包含判断——原生识别返回前
+    （VisionMatchMixin.native_find_targets）直接调用，图片点击的实际落点（actions.mouse）
+    经 point_in_search_regions 归一化后也调用这里；各自再写一遍包含判断就会再次出现
+    "某条路径忘了过滤"。空区域列表表示本次
     没有限定范围（整桌面搜索），此时任何点都算在范围内。
 
     Args:

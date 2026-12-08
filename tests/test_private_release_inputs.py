@@ -344,5 +344,38 @@ class PrivateReleaseInputsTests(unittest.TestCase):
             self.assertEqual(steps[name]["if"], "steps.private-inputs.outputs.available == 'true'")
 
 
+    def test_public_boundary_rejects_private_root_paths(self):
+        """AGENTS.md:90 指定的五个私有根路径必须被机械门禁逐个拒绝。"""
+        private_paths = (
+            "AGENTS.md",
+            "ARCHITECTURE.md",
+            "CONTEXT.md",
+            "ROADMAP.md",
+            "tests/TEST_MATRIX.md",
+        )
+        for path in private_paths:
+            with self.subTest(path=path), tempfile.TemporaryDirectory() as tmp:
+                root = Path(tmp)
+                subprocess.run(["git", "init", "-q", str(root)], capture_output=True, check=True)
+                target = root / path
+                target.parent.mkdir(parents=True, exist_ok=True)
+                target.write_text("private", encoding="utf-8")
+                subprocess.run(
+                    ["git", "add", "-f", "--", path], cwd=root, capture_output=True, check=True
+                )
+                with self.assertRaisesRegex(RuntimeError, "禁止公开的文件"):
+                    assert_public_source_boundary(root)
+
+    def test_public_boundary_allows_public_path(self):
+        """公开路径正向对照：门禁不应把普通公开文件误判为私有资料。"""
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            subprocess.run(["git", "init", "-q", str(root)], capture_output=True, check=True)
+            (root / "README.md").write_text("public", encoding="utf-8")
+            subprocess.run(
+                ["git", "add", "--", "README.md"], cwd=root, capture_output=True, check=True
+            )
+            assert_public_source_boundary(root)
+
 if __name__ == "__main__":
     unittest.main()

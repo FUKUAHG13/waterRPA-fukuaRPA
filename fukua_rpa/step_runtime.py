@@ -15,7 +15,7 @@ from .constants import (
     TASK_TYPE_WAIT_WINDOW,
 )
 from .scheduler import non_negative_int, positive_int
-from .task_model import config_bool
+from .task_model import config_bool, effective_use_grayscale
 
 # FR-20260809-D1-④: 流程/等待类命令——内层尝试循环强制单次（单一真相源，
 # engine/core.py 不再自行实现同一强制）。
@@ -102,10 +102,11 @@ class StepExecutionPolicy:
                 confidence = float(task.get("custom_conf", default_confidence))
             except (TypeError, ValueError, OverflowError):
                 confidence = float(default_confidence)
-            use_grayscale = config_bool(task.get("custom_gray", default_grayscale))
         else:
             confidence = float(default_confidence)
-            use_grayscale = bool(default_grayscale)
+        # DESIGN: validation and runtime share one resolution of the effective
+        # grayscale flag; otherwise a template can pass precheck but fail silently.
+        use_grayscale = effective_use_grayscale(task, default_grayscale)
 
         repeat_mode = str(task.get("repeat_mode", "执行一次"))
         repeat_count = positive_int(task.get("repeat_count", 1), 1)

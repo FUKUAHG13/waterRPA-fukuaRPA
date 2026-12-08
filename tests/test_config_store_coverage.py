@@ -56,6 +56,7 @@ from fukua_rpa.constants import (
     PROFILE_BACKUP_VERSION,
     PROFILE_COMMIT_FORMAT,
     PROFILE_COMMIT_VERSION,
+    PROFILE_SCHEMA_VERSION,
 )
 from fukua_rpa.preview_model import coordinate_preview_options
 from fukua_rpa.profile_structure import validate_profile_config_data
@@ -274,6 +275,40 @@ class TestRecordFromPayload(unittest.TestCase):
                 label="Test",
             )
         self.assertIn("版本无效", str(ctx.exception))
+
+    def test_external_envelope_version_shapes_are_rejected(self):
+        """REVIEW-20261202-003: 信封 version 只接受整数，缺失仍按 0。"""
+        for raw_version in (4.5, True, "3", -1, None):
+            with self.subTest(raw_version=raw_version):
+                payload = self._make_valid_payload()
+                payload["version"] = raw_version
+                with self.assertRaises(UnsupportedProfileVersion):
+                    _record_from_payload(
+                        payload,
+                        expected_format=PROFILE_BACKUP_FORMAT,
+                        maximum_version=PROFILE_BACKUP_VERSION,
+                        label="Test",
+                    )
+
+        missing = self._make_valid_payload()
+        missing.pop("version")
+        record = _record_from_payload(
+            missing,
+            expected_format=PROFILE_BACKUP_FORMAT,
+            maximum_version=PROFILE_BACKUP_VERSION,
+            label="Test",
+        )
+        self.assertIn("A", record.profiles)
+
+        future = self._make_valid_payload()
+        future["version"] = PROFILE_BACKUP_VERSION + 1
+        with self.assertRaises(UnsupportedProfileVersion):
+            _record_from_payload(
+                future,
+                expected_format=PROFILE_BACKUP_FORMAT,
+                maximum_version=PROFILE_BACKUP_VERSION,
+                label="Test",
+            )
 
     def test_invalid_profiles_raises(self):
         # Line 248: validate_profiles_payload returns error
@@ -946,6 +981,100 @@ class TestLoadProfilesStateRecovery(unittest.TestCase):
             _write_backup_file(backup_path, profiles_b, "A", generation=gen)
             loaded = load_profiles_state(settings, config_path, backup_path)
             self.assertEqual(loaded.source, "pending_backup")
+
+
+class TestExternalProfileSchemaVersionShapes(unittest.TestCase):
+    """REVIEW-20261202-003: 真实签名备份的版本形状与只读保护。"""
+
+    def _setup(self, tmp):
+        config_path = os.path.join(tmp, "config.ini")
+        backup_path = os.path.join(tmp, "profiles_backup.json")
+        settings = QSettings(config_path, QSettings.IniFormat)
+        return config_path, backup_path, settings
+
+    def _write_signed_backup(self, backup_path, profiles, current="A", generation=1):
+        """写入带有效签名/提交签名的备份，版本形状由调用方决定。"""
+        atomic_write_json(
+            backup_path,
+            {
+                "format": PROFILE_BACKUP_FORMAT,
+                "version": PROFILE_BACKUP_VERSION,
+                "app_version": "test",
+                "saved_at": "2026-12-02 00:00:00",
+                "generation": generation,
+                "current_profile": current,
+                "signature": profiles_signature(profiles, current)[1],
+                "commit_signature": _commit_signature(
+                    profiles, current, generation
+                ),
+                "profiles": profiles,
+            },
+        )
+
+    def test_external_profile_schema_version_shapes_block_and_preserve_bytes(self):
+        for raw_version in (4.5, 4.0, True, False, "4", -1, None):
+            with (
+                self.subTest(raw_version=raw_version),
+                tempfile.TemporaryDirectory() as tmp,
+            ):
+                config_path, backup_path, settings = self._setup(tmp)
+                profiles = _make_valid_profiles("A")
+                profiles["A"]["_schema_version"] = raw_version
+                self._write_signed_backup(backup_path, profiles)
+                with open(backup_path, "rb") as handle:
+                    before = handle.read()
+
+                loaded = load_profiles_state(settings, config_path, backup_path)
+
+                self.assertEqual(loaded.source, "unsupported")
+                self.assertTrue(loaded.persistence_blocked)
+                self.assertEqual(loaded.profiles, {})
+                persist_profiles(
+                    settings,
+                    backup_path,
+                    profiles,
+                    "A",
+                    persistence_blocked=True,
+                )
+                with open(backup_path, "rb") as handle:
+                    self.assertEqual(handle.read(), before)
+
+    def test_normal_integer_profile_version_loads_and_saves(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            config_path, backup_path, settings = self._setup(tmp)
+            profiles = _make_valid_profiles("A")
+            profiles["A"]["future_profile_field"] = {"kept": True}
+            self._write_signed_backup(backup_path, profiles)
+            with open(backup_path, "rb") as handle:
+                before_load = handle.read()
+
+            loaded = load_profiles_state(settings, config_path, backup_path)
+
+            self.assertFalse(loaded.persistence_blocked)
+            self.assertIn("A", loaded.profiles)
+            # 加载必须只读：原备份字节不变。
+            with open(backup_path, "rb") as handle:
+                self.assertEqual(handle.read(), before_load)
+
+            persist_profiles(
+                settings,
+                backup_path,
+                loaded.profiles,
+                loaded.current_profile,
+            )
+            reloaded_profiles, current, error = load_profiles_backup(backup_path)
+            self.assertEqual(error, "")
+            self.assertEqual(current, "A")
+            self.assertIs(
+                type(reloaded_profiles["A"]["_schema_version"]), int
+            )
+            self.assertEqual(
+                reloaded_profiles["A"]["_schema_version"],
+                PROFILE_SCHEMA_VERSION,
+            )
+            self.assertEqual(
+                reloaded_profiles["A"]["future_profile_field"], {"kept": True}
+            )
 
 
 class TestLoadSettingsRecord(unittest.TestCase):

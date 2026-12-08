@@ -66,6 +66,11 @@ class RecordingTimingContext:
             logger.debug("录制段结束(%s)：释放 %d 键 / %d 按钮", reason, len(self.pressed), len(self.buttons))
         self.reset()
 
+    def close_segment_if_active(self, engine: Any, *, reason: str = "") -> None:
+        """Close an open recording segment at an explicit control-flow boundary."""
+        if self.has_segment:
+            self.close_segment(engine, reason=reason)
+
     def add_paused_seconds(self, paused_seconds: float) -> None:
         """No-op kept for the debug-pause hook in ``RPAEngine._debug_allows_step``.
 

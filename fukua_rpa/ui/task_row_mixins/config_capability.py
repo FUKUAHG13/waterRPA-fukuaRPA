@@ -77,6 +77,11 @@ class TaskRowConfigCapabilityMixin:
             return ""
 
     def test_image_recognition(self):
+        # B-02：外部删除图片后，已物化的行也可能保留可见按钮；点击时
+        # 再次确认文件可用，缺失则隐藏按钮且不启动识别。
+        if not self.image_test_available():
+            self.recognition_test_btn.setVisible(False)
+            return
         main_window = self.window()
         if hasattr(main_window, "test_task_image_recognition"):
             main_window.test_task_image_recognition(self)

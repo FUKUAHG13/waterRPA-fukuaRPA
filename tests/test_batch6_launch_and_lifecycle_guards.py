@@ -377,10 +377,17 @@ class CoordinatePickerLifecycleTests(unittest.TestCase):
         _APP.processEvents()
 
     def _rows(self):
-        return [
-            self.window.task_list.itemWidget(self.window.task_list.item(index))
-            for index in range(self.window.task_list.count())
-        ]
+        # TEST-20261204-004：常态行由轻量委托绘制，不预建 TaskRow。取点器
+        # 生命周期测试需要真实可操作控件，因此显式物化目标行；这仍验证真实
+        # 入口行为，而不是断言所有行必须常驻 itemWidget。
+        rows = []
+        for index in range(self.window.task_list.count()):
+            item = self.window.task_list.item(index)
+            widget = self.window.task_list.itemWidget(item)
+            if widget is None:
+                widget = self.window.ensure_task_item_widget(item)
+            rows.append(widget)
+        return rows
 
     def _open(self, row):
         row.start_coordinate_pick()

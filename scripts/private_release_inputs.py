@@ -40,6 +40,11 @@ FORBIDDEN_PUBLIC_PREFIXES = (
     ".scratch/", ".workbuddy/", ".workbuddy-ai/", "dist/", "build/", "native_core/build/",
     "crash_reports/", "imported_assets/", "profiles_history/",
 )
+# 维护者指定不得公开的根级文档。路径校验也使用这份名单识别真实私有文件。
+# 名单独立于 is_private_validation_path，以维持 source_files()/build_id 的计算口径。
+PRIVATE_PUBLIC_ROOTS = frozenset({
+    "agents.md", "architecture.md", "context.md", "roadmap.md", "tests/test_matrix.md",
+})
 
 
 def is_private_validation_path(relative: str) -> bool:
@@ -60,6 +65,7 @@ def assert_public_source_boundary(root: Path = ROOT) -> None:
         path = original.replace("\\", "/").casefold()
         if (
             is_private_validation_path(path)
+            or path in PRIVATE_PUBLIC_ROOTS
             or path in FORBIDDEN_PUBLIC_FILES
             or path.startswith(FORBIDDEN_PUBLIC_PREFIXES)
             or Path(path).suffix in {".dll", ".exe", ".zip", ".log", ".pyc", ".pdb", ".obj"}

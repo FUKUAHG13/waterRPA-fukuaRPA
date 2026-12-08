@@ -151,12 +151,18 @@ def default_profile_config() -> dict[str, Any]:
 
 def _profile_version(config: Mapping[str, Any]) -> int:
     raw = config.get("_schema_version", 0)
-    try:
-        version = int(raw)
-    except (TypeError, ValueError) as error:
-        raise ValueError(f"方案版本号无效：{raw}") from error
+    # SAFETY: 外部/未来格式的版本形状不得被 int() 静默转换（4.5/True/"4"
+    # 都会被 int() 接受并随后写回当前版本，覆盖原存储）。
+    if type(raw) is not int:
+        raise UnsupportedProfileVersion(
+            "方案版本号必须是整数；检测到外部或不受支持的版本形状，"
+            "已拒绝读取并保护原文件。"
+        )
+    version = raw
     if version < 0:
-        raise ValueError(f"方案版本号不能小于 0：{version}")
+        raise UnsupportedProfileVersion(
+            f"方案版本号不能小于 0：{version}；已拒绝读取并保护原文件。"
+        )
     if version < MIN_SUPPORTED_PROFILE_SCHEMA_VERSION:
         raise UnsupportedProfileVersion(
             f"方案版本 {version} 低于本程序支持的最低版本 "

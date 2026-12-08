@@ -40,3 +40,15 @@ LICENSE text eol=lf
 # 兜底；一旦某个包恰好不含 NUL，git 就会对它做换行转换并损坏压缩流。显式声明
 # 消除这一隐患，也让包与其中 manifest.json（eol=lf）的换行契约不再互相干扰。
 *.fkrplugin binary
+
+# REVIEW-20261207-001 / ADV-20261207-001：强制"检出字节 == 清单原字节"。
+# 下列路径先前只命中 `* text=auto`，在 Windows 默认 eol 下检出为 CRLF，
+# 而清单记录 blob 的 LF，导致验证副本必须手工回写。显式钉死 LF。
+.gitattributes text eol=lf
+.gitignore text eol=lf
+assets/*.manifest text eol=lf
+*.spec text eol=lf
+# Windows PS 5.1 对 UTF-8 无 BOM 脚本按 ANSI 解码；中文注释会把行尾字节吞入
+# 多字节字符，LF 无 BOM 时下一行被吞并导致 -File 解析失败。该脚本以
+# LF + UTF-8 BOM 入库，并保持检出字节不变（A16_ps1_eol_probe.log）。
+native_core/build_native_core.ps1 text eol=lf

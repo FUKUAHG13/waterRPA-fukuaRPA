@@ -9,7 +9,7 @@ from collections.abc import Iterable
 from dataclasses import dataclass
 from pathlib import Path
 
-from scripts.private_release_inputs import is_private_validation_path
+from scripts.private_release_inputs import PRIVATE_PUBLIC_ROOTS, is_private_validation_path
 
 ROOT = Path(__file__).resolve().parents[1]
 
@@ -89,6 +89,17 @@ SUITES = {
         # 滚动条拖动热路径与轻量摘要占位（v1.1.19）：守护锚点定位、差量物化、
         # 占位互斥与松手补齐（ui/task_list.py 与 ui/task_list_mixins/virtualization.py）。
         "tests.test_scroll_performance_v1119",
+        # TEST-20261204-005：常态轻量行绘制与备注首击编辑的新回归，守护
+        # ui/task_list.py、ui/task_list_mixins/scroll_preview.py。
+        "tests.test_scroll_lightweight_v1134",
+        "tests.test_lightweight_note_v1201",
+        # v1.1.41：滚动热路径字段缓存、按行失效、本地坐标绘制与文件检查
+        # 退出重绘路径的回归，守护 scroll_preview.py 的绘制/缓存契约。
+        "tests.test_scroll_perf_v1141",
+        "tests.test_addrow_geometry_v1140",
+        "tests.test_drag_context_menu_v1140",
+        # REVIEW-20261204-003：字段级原位编辑与真实拖动返修的可执行回归。
+        "tests.test_inline_field_editor_v1136r",
         # 同版式滚动预览的共享度量与摘要拆列契约（v1.1.20）：守护
         # ui/task_row_metrics.py 的基线 golden 几何与 scroll_preview.py 的分列逻辑。
         "tests.test_task_row_metrics_contract",
@@ -144,6 +155,11 @@ SUITES = {
         # C-1：设置对话框延迟构建后的两段式守护。不再依赖「先 ensure 对话框」的
         # 统一夹具，专门覆盖 capture/apply 的宿主态、收养与构建失败路径。
         "tests.test_c1_settings_two_phase",
+        # REVIEW-20261205-001 / DEFECT-20261205-003：v1.1.40 已存在的 UI 返修回归，
+        # 守护步骤行外观、图标/「测」按钮、行高与预览几何；此前漏登记导致
+        # test_every_test_module_belongs_to_an_impact_suite 门禁恒红且定向漏测。
+        "tests.test_review_20261204_005_row_appearance",
+        "tests.test_review_20261204_006_icon_test_button",
     ),
     "workflow": (
         "tests.test_advanced_image_actions",
@@ -734,7 +750,7 @@ class ImpactPlan:
 RULES = (
     ImpactRule(
         ("AGENTS.md", "docs/代码审查基准.md", "docs/代码审查模板.md", "docs/开发备份与恢复规范.md",
-         "scripts/check_review_workflow.py", ".github/workflows/**"),
+         "scripts/check_review_workflow.py", "scripts/run_review_evidence.py", ".github/workflows/**"),
         ("review",),
         "审查路由、原字节备份与交付证据校验",
     ),
@@ -1104,8 +1120,8 @@ def stale_rule_patterns() -> tuple[str, ...]:
         一个不命中，导致「glob 说存在、运行期其实永不命中」的死规则被放行。
       * 基准不同——文件系统含构建产物、缓存等被忽略文件，会让门禁在开发者本机
         变绿却在干净检出上失败；一般只纳入 Git 跟踪或标准未忽略文件。
-    维护者明确排除公开的私有验证资料例外：正式验证会在隔离目录补齐并绑定其
-    指纹，因此具体私有文件存在时仍是有效规则；缺失文件及其他忽略路径不能豁免。
+    正式验证在隔离目录中补齐维护者指定的私有资料。只有明确登记且位于根目录内的
+    实际文件能命中这些规则，缺失文件及其他忽略路径仍会报错。
     git 不可用时（例如从 tarball 解压的源码树）返回空元组：此时无从判定，不报假
     阳性；CI 与开发机都是 git 检出，门禁在真正需要它的场景里始终生效。
     """
@@ -1133,7 +1149,10 @@ def stale_rule_patterns() -> tuple[str, ...]:
             seen.add(pattern)
             private_path = ROOT / pattern
             if (
-                is_private_validation_path(pattern)
+                (
+                    is_private_validation_path(pattern)
+                    or pattern.casefold() in PRIVATE_PUBLIC_ROOTS
+                )
                 and private_path.is_file()
                 and private_path.resolve().is_relative_to(ROOT.resolve())
             ):

@@ -133,6 +133,30 @@ class TestImpactSelectionTests(unittest.TestCase):
         # 且当时的测试断言了同一批虚构路径，导致漂移无法被发现。
         self.assertEqual(stale_rule_patterns(), ())
 
+    def test_private_root_document_is_valid_only_while_present(self):
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            subprocess.run(["git", "init", "-q"], cwd=root, check=True)
+            exclude = root / ".git" / "info" / "exclude"
+            exclude.parent.mkdir(parents=True, exist_ok=True)
+            exclude.write_text("/AGENTS.md\n/local-notes.md\n", encoding="utf-8")
+            (root / "tooling.py").touch()
+            (root / "local-notes.md").touch()
+            rules = (
+                ImpactRule(
+                    ("AGENTS.md", "tooling.py", "local-notes.md"),
+                    ("review",),
+                    "发布验证输入",
+                ),
+            )
+            with (
+                mock.patch("scripts.test_impact.ROOT", root),
+                mock.patch("scripts.test_impact.RULES", rules),
+            ):
+                self.assertEqual(stale_rule_patterns(), ("AGENTS.md", "local-notes.md"))
+                (root / "AGENTS.md").write_text("# 私有协作规范\n", encoding="utf-8")
+                self.assertEqual(stale_rule_patterns(), ("local-notes.md",))
+
     def test_stale_pattern_detection_is_not_vacuous(self):
         # 门禁本身必须能失败：注入一个不存在的路径与一个仍然有效的路径，
         # 只有前者应被报告，避免 stale_rule_patterns() 退化为恒真断言。

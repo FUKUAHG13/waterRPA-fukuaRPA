@@ -35,6 +35,7 @@ from ...workflow_summary import task_drag_summary
 from ..accessibility import apply_accessible_metadata
 from ..lifecycle import is_runtime_editing_locked
 from ..task_row import TaskRow
+from ..task_row_binding import normalize_lightweight_task_data
 
 logger = logging.getLogger(__name__)
 
@@ -262,7 +263,11 @@ class WorkflowStepEditMixin:
             return None
         if record_undo:
             self.host.push_undo_state()
-        materialize = bool(materialize or data is None)
+        # REVIEW-ADDROW-20261204-001：空步骤新增必须沿用轻量委托的紧凑行版式。
+        # 旧规则在 data is None 时强制物化完整 TaskRow，动作/参数框比委托宽
+        # 6/16 px；点击别处回收控件后又缩回委托几何，出现“框先变大再变小”。
+        # 只有显式携带 data 且调用方要求 materialize 时才物化，既有编辑入口不变。
+        materialize = bool(materialize and data is not None)
         item = QListWidgetItem()
         if index is None:
             self.host.task_list.addItem(item)
@@ -271,8 +276,12 @@ class WorkflowStepEditMixin:
         inserted_row = self.host.task_list.row(item)
         if materialize:
             self.host.restore_row_widget(item, data or {})
+            # 单步新增保留原编辑入口（FR-SCROLL-20261203-002）。
+            mark = getattr(self.host.task_list, "mark_row_active", None)
+            if callable(mark):
+                mark(item)
         else:
-            task_data = copy.deepcopy(data)
+            task_data = normalize_lightweight_task_data(data)
             item.setSizeHint(self.host.task_list.virtual_row_size_hint())
             item.setData(Qt.UserRole, task_data)
             item.setData(
@@ -365,6 +374,7 @@ class WorkflowStepEditMixin:
             row_widget.close_config_dialog()
         if row_widget is not None:
             self.host.task_list.removeItemWidget(item)
+            self.host.task_list.unregister_bound_row(item)
         self.host.task_list.takeItem(int(row))
         if row_widget is not None:
             row_widget.hide()
@@ -485,6 +495,7 @@ class WorkflowStepEditMixin:
         self.host.apply_ui_scale_to_widget(row_widget)
         item.setSizeHint(row_widget.sizeHint())
         self.host.task_list.setItemWidget(item, row_widget)
+        self.host.task_list.register_bound_row(item)
         # FR-20261008-803: step rows are created dynamically, so the window-level
         # apply_accessible_metadata calls (run once at construction) never reached
         # their icon-only buttons — the gear and delete buttons have no text and
@@ -503,6 +514,10 @@ class WorkflowStepEditMixin:
         )
         row_widget.set_group_presentation(item.data(Qt.UserRole + 2))
         row_widget.set_selected(item.isSelected())
+        # FR-LAYOUT-20261204-002：set_selected 的样式变更会再次使布局失效；
+        # 立即激活后才能保证物化首帧的备注列与轻量预览同边界。
+        row_widget.layout.invalidate()
+        row_widget.layout.activate()
         item.setData(Qt.UserRole, row_widget.get_data())
         item.setData(Qt.UserRole + 1, row_widget.drag_summary())
         item.setText("")
@@ -519,6 +534,10 @@ class WorkflowStepEditMixin:
         row_widget.set_runtime_editing_enabled(
             not is_runtime_editing_locked(self.host)
         )
+        # 最后再激活一次：缩放、索引和选中样式都会使布局失效，必须在这之后
+        # 固定备注列边界，否则物化首帧与轻量预览错列。
+        row_widget.layout.invalidate()
+        row_widget.layout.activate()
         return row_widget
 
 
